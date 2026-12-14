@@ -550,7 +550,11 @@ fn main() -> Result<()> {
             {
                 println!(
                     "features: {} | defaults: {} | offline: {} | jobs: {}",
-                    cfg.features.join(","),
+                    if cfg.features.is_empty() {
+                        "none requested".into()
+                    } else {
+                        cfg.features.join(",")
+                    },
                     !cfg.no_default_features,
                     cfg.offline,
                     cfg.jobs.map_or_else(|| "Cargo".into(), |n| n.to_string())
@@ -566,6 +570,9 @@ fn main() -> Result<()> {
         if let Some(a) = &cfg.app {
             #[cfg(target_os = "macos")]
             a.macos.describe()?;
+            if !a.self_test.is_empty() {
+                println!("Run app self-test before deployment");
+            }
             println!(
                 "{} Swift sources, sign and verify {}.app",
                 a.swift.len(),
@@ -617,6 +624,9 @@ fn main() -> Result<()> {
         }
     } else {
         let artifacts = cargo::build(&cfg, &opts, previous.as_ref(), &mut outputs)?;
+        if !artifacts.bins.is_empty() {
+            println!("Cargo executables: {}", artifacts.bins.len());
+        }
         if let Some(a) = &cfg.app {
             #[cfg(not(target_os = "macos"))]
             anyhow::bail!("{} requires macOS", a.name);

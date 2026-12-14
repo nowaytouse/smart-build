@@ -54,7 +54,11 @@ fn cargo_receipt_tracks_input_drift_and_output_tampering() {
     assert!(cli(root, &[], true).contains("cached: worker"));
     cli(root, &["--check"], true);
     fs::write(root.join("src/main.rs"), "fn main( {").unwrap();
-    assert!(cli(root, &["--check"], false).contains("src/main.rs"));
+    assert!(
+        cli(root, &["--check"], false)
+            .replace('\\', "/")
+            .contains("src/main.rs")
+    );
     cli(root, &[], false);
     cli(root, &["--verify"], true);
     let bin = root

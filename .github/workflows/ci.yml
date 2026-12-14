@@ -4,8 +4,15 @@ permissions:
   contents: read
 
 jobs:
-  macos:
-    runs-on: macos-15
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: macos, os: macos-15}
+          - {name: windows, os: windows-latest}
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -19,3 +26,4 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --release --locked
       - run: target/release/smart-build --plan
+        shell: bash
