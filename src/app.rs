@@ -1,7 +1,8 @@
 use super::*;
 use crate::{publish::publish_app_bundle, uuid::macho_image_ids};
+use std::os::unix::fs::PermissionsExt;
 
-fn run(cmd: &mut Command) -> Result<()> {
+pub fn run(cmd: &mut Command) -> Result<()> {
     let status = cmd
         .status()
         .with_context(|| format!("start {:?}", cmd.get_program()))?;
@@ -39,40 +40,6 @@ pub fn audit(e: &External) -> Result<()> {
         e.bundle.display(),
         e.images.len()
     );
-    Ok(())
-}
-
-fn sign(path: &Path) -> Result<()> {
-    run(Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(path))
-}
-
-fn idle(path: &Path) -> Result<()> {
-    let root = path.canonicalize()?;
-    use std::os::unix::ffi::OsStrExt;
-    // SAFETY: null requests the count. Both subsequent buffers are sized in bytes.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    ensure!(count > 0, "could not enumerate processes");
-    let mut pids = vec![0i32; count as usize + 256];
-    let size = std::mem::size_of_val(pids.as_slice()).try_into()?;
-    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
-    ensure!(
-        n > 0 && (n as usize) < pids.len(),
-        "incomplete process list"
-    );
-    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    for &pid in &pids[..n as usize] {
-        let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-        if len <= 0 {
-            continue;
-        }
-        let exe = Path::new(std::ffi::OsStr::from_bytes(&buf[..len as usize]));
-        ensure!(
-            !exe.starts_with(&root) && !exe.canonicalize().is_ok_and(|p| p.starts_with(&root)),
-            "app or helper running; deployment deferred"
-        );
-    }
     Ok(())
 }
 
@@ -125,71 +92,129 @@ pub fn swift_toolchain() -> Result<String> {
     Ok(hash.finalize().to_hex().to_string())
 }
 
-pub fn deploy(
-    a: &Bundle,
-    artifacts: &BTreeMap<String, PathBuf>,
-    old: Option<&Receipt>,
-    inputs: &Hashes,
-    force: bool,
-    current: impl Fn() -> Result<()>,
-    save: impl FnOnce(Hashes) -> Result<()>,
-) -> Result<()> {
-    let dest = PathBuf::from(format!("{}.app", a.name));
-    let exists = owned(&dest, old)?;
-    if exists
-        && !force
-        && old.is_some_and(|r| {
-            r.inputs == *inputs
-                && artifacts.values().all(|p| {
-                    r.outputs.contains_key(p) && hash_file(p).ok().as_ref() == r.outputs.get(p)
-                })
-        })
-    {
-        verify(&dest)?;
-        println!("App unchanged: {}", dest.display());
-        return current();
+fn check_image(from: &Path, to: &Path) -> Result<()> {
+    let ids = macho_image_ids(from).with_context(|| format!("read UUID of {}", from.display()))?;
+    ensure!(
+        macho_image_ids(to).as_ref() == Some(&ids),
+        "signed image differs from {}",
+        from.display()
+    );
+    Ok(())
+}
+
+fn install_binary(a: &Bundle, src: &Path, dest: &Path, entitled: bool) -> Result<()> {
+    ensure!(!dest.try_exists()?, "duplicate binary: {}", dest.display());
+    fs::copy(src, dest)?;
+    a.macos.sign(dest, entitled)?;
+    verify_signature(dest)?;
+    check_image(src, dest)
+}
+
+fn verify_signature(path: &Path) -> Result<()> {
+    run(Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(path))
+}
+
+fn test(a: &Bundle, staged: &Path, host: &Path) -> Result<()> {
+    if a.self_test.is_empty() {
+        return Ok(());
     }
-    let staging = tempfile::Builder::new()
-        .prefix(".smart-build-")
+    let root = tempfile::Builder::new()
+        .prefix("self-test-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(STATE)?;
-    let staged = staging.path().join(&dest);
+    let temp = root.path().canonicalize()?;
+    let state = temp.join("state");
+    fs::create_dir(&state)?;
+    let mut exe = host.to_owned();
+    if let Some(id) = &a.macos.test_identifier {
+        let qa = temp.join("Test.app");
+        let contents = qa.join("Contents");
+        fs::create_dir_all(contents.join("MacOS"))?;
+        exe = contents.join("MacOS").join(&a.name);
+        fs::copy(host, &exe)?;
+        let info = contents.join("Info.plist");
+        fs::copy(staged.join("Contents/Info.plist"), &info)?;
+        std::os::unix::fs::symlink(
+            staged.join("Contents/Resources").canonicalize()?,
+            contents.join("Resources"),
+        )?;
+        run(Command::new("/usr/bin/plutil")
+            .args(["-replace", "LSBackgroundOnly", "-bool", "true"])
+            .arg(&info))?;
+        run(Command::new("/usr/bin/plutil")
+            .args(["-replace", "CFBundleIdentifier", "-string", id])
+            .arg(&info))?;
+        run(Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--timestamp=none"])
+            .arg(qa))?;
+        check_image(host, &exe)?;
+    }
+    let mut cmd = Command::new(exe);
+    cmd.args(&a.self_test).env("TMPDIR", &state);
+    for key in &a.macos.test_state_env {
+        cmd.env(key, &state);
+    }
+    println!("Running {} self-test", a.name);
+    let mut child = cmd.spawn()?;
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "self-test failed: {status}");
+            return Ok(());
+        }
+        if start.elapsed().as_secs() >= 60 {
+            let _ = child.kill();
+            child.wait()?;
+            anyhow::bail!("candidate self-test exceeded 60 seconds");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn assemble(
+    a: &Bundle,
+    products: &cargo::Products,
+    staged: &Path,
+    reuse: Option<&Path>,
+) -> Result<()> {
     let contents = staged.join("Contents");
     let macos = contents.join("MacOS");
     let resources = contents.join("Resources");
     fs::create_dir_all(&macos)?;
     fs::create_dir(&resources)?;
     let host = macos.join(&a.name);
+    let mac = &a.macos;
     if a.swift.is_empty() {
         fs::copy(
-            artifacts.values().next().context("missing Rust host")?,
+            products.bins.values().next().context("missing Rust host")?,
             &host,
         )?;
     } else {
-        let reusable = exists
-            && !force
-            && old.is_some_and(|r| {
-                // Only reuse a signed host when every changed input is Rust source.
-                inputs.keys().chain(r.inputs.keys()).all(|p| {
-                    p.extension().is_some_and(|ext| ext == "rs") || inputs.get(p) == r.inputs.get(p)
-                })
-            });
-        if reusable {
-            verify(&dest)?;
+        if let Some(dest) = reuse {
+            verify(dest)?;
             fs::copy(dest.join("Contents/MacOS").join(&a.name), &host)?;
             println!("cached: Swift host");
         } else {
-            run(Command::new("/usr/bin/xcrun")
-                .args(["swiftc", "-O"])
-                .args(a.swift.iter().map(|p| Path::new(".").join(p)))
-                .arg("-o")
-                .arg(&host))?;
+            mac.compile(&host, &a.swift, None)?;
         }
-        for (name, path) in artifacts {
-            relative(Path::new(name))?;
-            let target = macos.join(name);
-            ensure!(!target.try_exists()?, "helper conflicts with host: {name}");
-            fs::copy(path, &target)?;
-            sign(&target)?;
+        let location = if mac.workers_in_resources {
+            &resources
+        } else {
+            &macos
+        };
+        for (name, path) in &products.bins {
+            install_binary(a, path, &location.join(name), true)?;
+        }
+    }
+    if let Some(path) = &products.library {
+        let name = path.file_name().context("invalid cdylib name")?;
+        let frameworks = contents.join("Frameworks");
+        fs::create_dir(&frameworks)?;
+        install_binary(a, path, &frameworks.join(name), false)?;
+        if mac.library_in_resources {
+            install_binary(a, path, &resources.join(name), false)?;
         }
     }
     for p in &a.resources {
@@ -201,60 +226,98 @@ pub fn deploy(
         );
         fs::copy(p, target)?;
     }
-    fs::write(
-        contents.join("Info.plist"),
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>{0}</string>
-<key>CFBundleName</key><string>{0}</string>
-<key>CFBundleIdentifier</key><string>{1}</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-</dict></plist>"#,
-            a.name, a.identifier
-        ),
-    )?;
-    sign(&staged)?;
-    verify(&staged)?;
-    if !a.self_test.is_empty() {
-        let mut child = Command::new(&host).args(&a.self_test).spawn()?;
-        let start = std::time::Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                ensure!(status.success(), "self-test failed: {status}");
-                break;
-            }
-            if start.elapsed().as_secs() >= 60 {
-                let _ = child.kill();
-                child.wait()?;
-                anyhow::bail!("candidate self-test exceeded 60 seconds");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        verify(&staged)?;
-    }
-    let expected: Hashes = snapshot([staged.clone()])?
+    mac.resources(&resources)?;
+    mac.install_plist(a, &contents)?;
+    mac.sign(staged, true)?;
+    verify(staged)?;
+    test(a, staged, &host)?;
+    verify(staged)
+}
+
+fn relocated(staged: &Path, dest: &Path) -> Result<Hashes> {
+    snapshot([staged.to_owned()])?
         .into_iter()
-        .map(|(p, h)| (dest.join(p.strip_prefix(&staged).unwrap()), h))
-        .collect();
-    current()?;
-    ensure!(
-        owned(&dest, old)? == exists,
-        "destination changed during build"
-    );
-    if exists {
-        idle(&dest)?;
+        .map(|(p, h)| Ok((dest.join(p.strip_prefix(staged)?), h)))
+        .collect()
+}
+
+pub fn deploy(
+    a: &Bundle,
+    products: &cargo::Products,
+    old: Option<&Receipt>,
+    inputs: &Hashes,
+    opts: &Options,
+    current: impl Fn() -> Result<()>,
+    save: impl FnOnce(Hashes) -> Result<()>,
+) -> Result<()> {
+    let dest = PathBuf::from(format!("{}.app", a.name));
+    let previous = if opts.adopt {
+        ensure!(
+            old.is_none(),
+            "already managed; --adopt is only for the first migration"
+        );
+        verify(&dest)?;
+        let info = native::plist(&dest.join("Contents/Info.plist"))?;
+        ensure!(
+            native::string(&info, "CFBundleIdentifier")? == a.identifier
+                && native::string(&info, "CFBundleExecutable")? == a.name,
+            "refusing to adopt unrelated bundle"
+        );
+        Some(snapshot([dest.clone()])?)
+    } else if !opts.stage && owned(&dest, old)? {
+        Some(recorded_files(&dest, old.context("missing prior receipt")?))
+    } else {
+        None
+    };
+    let existing = previous.is_some() && !opts.force && !opts.adopt;
+    if existing
+        && old.is_some_and(|r| {
+            r.inputs == *inputs
+                && products.paths().all(|p| {
+                    r.outputs.contains_key(p) && hash_file(p).ok().as_ref() == r.outputs.get(p)
+                })
+        })
+    {
+        verify(&dest)?;
+        current()?;
+        println!("App unchanged: {}", dest.display());
+        return Ok(());
     }
-    if let Err(err) = publish_app_bundle(&staged, &dest, exists, |path| {
-        if exists {
-            let prior = old.context("missing prior receipt")?;
-            let saved: Hashes = snapshot([staged.clone()])?
-                .into_iter()
-                .map(|(p, h)| (dest.join(p.strip_prefix(&staged).unwrap()), h))
-                .collect();
+    let staging = tempfile::Builder::new()
+        .prefix("candidate-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(STATE)?;
+    let staged = staging.path().join(&dest);
+    let reusable = existing
+        && old.is_some_and(|r| {
+            inputs.keys().chain(r.inputs.keys()).all(|p| {
+                p.extension().is_some_and(|ext| ext == "rs")
+                    || p == Path::new("<revision>")
+                    || inputs.get(p) == r.inputs.get(p)
+            })
+        });
+    assemble(a, products, &staged, reusable.then_some(dest.as_path()))?;
+    let expected = relocated(&staged, &dest)?;
+    current()?;
+    if opts.stage {
+        println!(
+            "Verified candidate (not deployed): {}",
+            staging.keep().join(dest).display()
+        );
+        return Ok(());
+    }
+    let _locks = a.coordination.acquire()?;
+    if let Some(prior) = &previous {
+        ensure!(
+            snapshot([dest.clone()])? == *prior,
+            "destination changed during build"
+        );
+        guard::idle(&dest, a)?;
+    }
+    if let Err(err) = publish_app_bundle(&staged, &dest, previous.is_some(), |path| {
+        if let Some(prior) = &previous {
             ensure!(
-                saved == recorded_files(&dest, prior),
+                relocated(&staged, &dest)? == *prior,
                 "old app changed at publication"
             );
         }
@@ -267,6 +330,12 @@ pub fn deploy(
         save(expected)
     }) {
         return Err(err.context(format!("staging retained at {}", staging.keep().display())));
+    }
+    if opts.adopt {
+        println!(
+            "Previous app retained: {}",
+            staging.keep().join(&dest).display()
+        );
     }
     println!("Deployed and verified: {}", dest.display());
     Ok(())

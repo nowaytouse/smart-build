@@ -12,13 +12,18 @@ use walkdir::WalkDir;
 
 #[cfg(target_os = "macos")]
 mod app;
+mod cargo;
+#[cfg(target_os = "macos")]
+mod guard;
+#[cfg(target_os = "macos")]
+mod native;
 #[cfg(any(target_os = "macos", test))]
 mod publish;
 #[cfg(target_os = "macos")]
 mod uuid;
 
 #[derive(Parser)]
-#[command(version,about, group=clap::ArgGroup::new("mode").args(["plan","check","verify","force"]))]
+#[command(version,about, group=clap::ArgGroup::new("mode").args(["plan","check","verify","force","adopt","stage"]))]
 struct Options {
     /// Project root (defaults to the current directory)
     #[arg(default_value = ".")]
@@ -38,12 +43,21 @@ struct Options {
     /// Reassemble the app even with unchanged inputs. Cargo retains its cache
     #[arg(long)]
     force: bool,
+    /// Build a verified candidate in private staging without publishing it
+    #[arg(long)]
+    stage: bool,
+    /// Replace a verified same-ID legacy app once, preserving its previous bundle
+    #[arg(long)]
+    adopt: bool,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Recipe {
     bins: Vec<String>,
+    packages: Vec<String>,
+    target_dir: Option<PathBuf>,
+    cdylib: Option<String>,
     inputs: Vec<PathBuf>,
     app: Option<Bundle>,
     external: Option<External>,
@@ -60,6 +74,18 @@ struct Bundle {
     resources: Vec<PathBuf>,
     #[serde(default)]
     self_test: Vec<String>,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    macos: native::Mac,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    coordination: guard::Coordination,
+    #[cfg(not(target_os = "macos"))]
+    #[serde(default, rename = "macos")]
+    _macos: Option<toml::Table>,
+    #[cfg(not(target_os = "macos"))]
+    #[serde(default, rename = "coordination")]
+    _coordination: Option<toml::Table>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +101,19 @@ type Hashes = BTreeMap<PathBuf, String>;
 struct Receipt {
     inputs: Hashes,
     outputs: Hashes,
+}
+
+fn component(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.trim() == name
+            && name != "."
+            && name != ".."
+            && !name.contains(['/', '\\', '\0'])
+            && !name.starts_with('-'),
+        "expected a single file name: {name}"
+    );
+    Ok(())
 }
 
 fn relative(path: &Path) -> Result<()> {
@@ -137,6 +176,8 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
     }
     if let Some(app) = &cfg.app {
         paths.extend(app.swift.iter().chain(&app.resources).cloned());
+        #[cfg(target_os = "macos")]
+        paths.extend(app.macos.paths());
     }
     for p in &paths {
         relative(p)?;
@@ -147,6 +188,10 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
     #[cfg(target_os = "macos")]
     if cfg.app.as_ref().is_some_and(|a| !a.swift.is_empty()) {
         hashes.insert("<swift-toolchain>".into(), app::swift_toolchain()?);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(a) = &cfg.app {
+        a.macos.stamp_inputs(&mut hashes)?;
     }
     if config.try_exists()? {
         hashes.insert("<recipe>".into(), hash_file(config)?);
@@ -171,82 +216,6 @@ fn differences(label: &str, old: &Hashes, new: &Hashes) -> bool {
         println!("... {} more {label} changes", count - 8);
     }
     count != 0
-}
-
-fn cargo_build(
-    bins: &[String],
-    old: Option<&Receipt>,
-    outputs: &mut Hashes,
-) -> Result<BTreeMap<String, PathBuf>> {
-    let mut cmd = Command::new("cargo");
-    cmd.args([
-        "build",
-        "--release",
-        "--locked",
-        "--message-format=json-render-diagnostics",
-    ]);
-    if bins.is_empty() {
-        cmd.arg("--bins");
-    }
-    for bin in bins {
-        cmd.arg("--bin").arg(bin);
-    }
-    let mut child = cmd.stdout(Stdio::piped()).spawn().context("start Cargo")?;
-    let mut artifacts = BTreeMap::new();
-    let mut cached = Vec::new();
-    let mut duplicate = false;
-    let mut finished = false;
-    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-        let msg: serde_json::Value = serde_json::from_str(&line?)?;
-        if msg["reason"] == "build-finished" {
-            finished = msg["success"] == true;
-        }
-        if msg["reason"] != "compiler-artifact" || msg["target"]["kind"][0] != "bin" {
-            continue;
-        }
-        if let (Some(name), Some(path)) =
-            (msg["target"]["name"].as_str(), msg["executable"].as_str())
-        {
-            let status = if msg["fresh"] == true {
-                cached.push(PathBuf::from(path));
-                "cached"
-            } else {
-                "built"
-            };
-            println!("{status}: {name}");
-            duplicate |= artifacts.insert(name.into(), PathBuf::from(path)).is_some();
-        }
-    }
-    ensure!(
-        child.wait()?.success() && finished,
-        "Cargo did not finish successfully"
-    );
-    ensure!(
-        !duplicate && !artifacts.is_empty() && bins.iter().all(|b| artifacts.contains_key(b)),
-        "missing or ambiguous binary targets"
-    );
-    let cache = Path::new(STATE).join("cargo.json");
-    let mut known: Hashes = if cache.try_exists()? {
-        serde_json::from_slice(&fs::read(&cache)?)?
-    } else {
-        Hashes::new()
-    };
-    outputs.extend(snapshot(artifacts.values().cloned())?);
-    for path in cached {
-        if let Some(hash) = known
-            .get(&path)
-            .or_else(|| old.and_then(|r| r.outputs.get(&path)))
-        {
-            ensure!(
-                outputs.get(&path) == Some(hash),
-                "Cargo reused a changed artifact: {}. Another build may have replaced it. Use a fresh CARGO_TARGET_DIR and run smart-build again, or rebuild the affected package before deploying.",
-                path.display()
-            );
-        }
-    }
-    known.extend(outputs.clone());
-    persist(&cache, &known)?;
-    Ok(artifacts)
 }
 
 fn verify_outputs(old: &Receipt) -> Result<()> {
@@ -281,10 +250,22 @@ fn main() -> Result<()> {
     } else {
         (Recipe::default(), None)
     };
+    if let Some(dir) = &cfg.target_dir {
+        relative(dir)?;
+    }
+    for name in cfg.bins.iter().chain(&cfg.packages).chain(&cfg.cdylib) {
+        component(name)?;
+    }
+    ensure!(
+        cfg.cdylib.is_none() || cfg.app.is_some(),
+        "cdylib requires a managed app"
+    );
     if let Some(ext) = &cfg.external {
         ensure!(
             cfg.app.is_none()
                 && cfg.bins.is_empty()
+                && cfg.packages.is_empty()
+                && cfg.target_dir.is_none()
                 && !cfg.inputs.is_empty()
                 && !ext.command.is_empty()
                 && !ext.images.is_empty(),
@@ -310,6 +291,11 @@ fn main() -> Result<()> {
             !a.swift.is_empty() || cfg.bins.len() == 1,
             "Rust app requires exactly one bin"
         );
+        #[cfg(target_os = "macos")]
+        {
+            a.coordination.validate()?;
+            a.macos.validate(a, cfg.cdylib.is_some())?;
+        }
         for path in a.swift.iter().chain(&a.resources) {
             relative(path)?;
             ensure!(path.is_file(), "expected a file: {}", path.display());
@@ -322,8 +308,8 @@ fn main() -> Result<()> {
         }
     }
     ensure!(
-        !opts.force || cfg.app.is_some(),
-        "--force requires a managed app; Cargo controls its own cache"
+        !(opts.force || opts.adopt || opts.stage) || cfg.app.is_some(),
+        "--force, --adopt and --stage require a managed app"
     );
     let state = Path::new(STATE);
     if state.try_exists()? {
@@ -417,7 +403,12 @@ fn main() -> Result<()> {
             };
             println!("Cargo release --locked: {targets} (Cargo decides freshness)");
         }
+        if let Some(lib) = &cfg.cdylib {
+            println!("Cargo cdylib: {lib}");
+        }
         if let Some(a) = &cfg.app {
+            #[cfg(target_os = "macos")]
+            a.macos.describe()?;
             println!(
                 "{} Swift sources, sign and verify {}.app",
                 a.swift.len(),
@@ -466,12 +457,7 @@ fn main() -> Result<()> {
             outputs.extend(snapshot([e.bundle.clone()])?);
         }
     } else {
-        let artifacts =
-            if cfg.app.as_ref().is_some_and(|a| !a.swift.is_empty()) && cfg.bins.is_empty() {
-                BTreeMap::new()
-            } else {
-                cargo_build(&cfg.bins, previous.as_ref(), &mut outputs)?
-            };
+        let artifacts = cargo::build(&cfg, previous.as_ref(), &mut outputs)?;
         if let Some(a) = &cfg.app {
             #[cfg(not(target_os = "macos"))]
             anyhow::bail!("{} requires macOS", a.name);
@@ -489,7 +475,7 @@ fn main() -> Result<()> {
                     &artifacts,
                     previous.as_ref(),
                     &before,
-                    opts.force,
+                    &opts,
                     current,
                     |bundle_files| {
                         let mut all = outputs.clone();

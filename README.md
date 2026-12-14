@@ -6,7 +6,8 @@ checks the installed bundle before retiring the previous one. No background serv
 
 ## Start
 
-Use a recent Rust toolchain. macOS app work also requires Xcode command line tools.
+Use a recent Rust toolchain and Xcode command line tools for macOS apps.
+From a checkout of Smart Build, install the CLI once. Run it at your project root.
 
 ```sh
 cargo install --locked --path .
@@ -25,15 +26,19 @@ Cargo.lock first. Cargo controls compilation and dependency freshness.
 | `smart-build` | Build, then write a local receipt only after success. |
 | `smart-build --verify` | Check recorded binaries or the managed app on disk. No claim about source freshness or a running process. |
 | `smart-build --check` | Compare declared input hashes and recorded outputs, including the app when configured. Requires a receipt. |
+| `smart-build --stage` | Build and test a private candidate. Keep it for inspection without updating the installed app or its receipt. |
+| `smart-build --adopt` | One-time migration of a signed same-ID, same-executable app with no receipt. Retain the old app at the printed backup path. |
 | `smart-build --force` | Reassemble a managed app, retaining Cargo's cache. |
 
 Ignore `.smart-build/` and your generated app in version control. Receipts
 contain machine-local paths. Keep the managed app receipt while using that app.
-The tool refuses to take ownership of an existing app without its receipt.
+Normal builds refuse to replace unmanaged or changed apps. Inspect the
+signer and origin yourself before explicitly adopting an app. Matching
+identifiers and valid signatures alone do not establish a trusted publisher.
 
 If Cargo reports a cache hit but the executable differs from the previous
 build, deployment stops. A separate Cargo invocation can cause this too.
-Set `CARGO_TARGET_DIR` to a fresh directory for the project and rebuild there
+Set `CARGO_TARGET_DIR` (or the recipe’s explicit `target_dir`) to a fresh directory and rebuild there
 to avoid deleting any shared cache. When developing this CLI, run
 `smart-build` before `cargo install --locked --path .` so the local build
 receipt is written first.
@@ -76,20 +81,60 @@ A failed post-swap check triggers rollback. On publication error inspect the
 reported staging directory. After a crash keep both copies and receipts until
 you have checked the installed version.
 
-## Existing builders
+## Native macOS configuration
 
-```sh
-smart-build ../Pemia --config examples/pemia.toml --plan
-smart-build ../Pemia --config examples/pemia.toml --verify
-smart-build ../Pemia --config examples/pemia.toml
+[The tested example](examples/desktop.toml) uses one Rust package for a
+worker and a dynamic library with a Swift host and a nested writer app.
+[The integration test](tests/cli.rs) creates all its inputs from scratch.
+
+* `packages` selects Cargo workspace packages for a single batched build.
+  `bins` selects their executables. `target_dir` overrides Cargo's target
+  directory. `cdylib` names a package built separately with Cargo rustc.
+  The library goes into Frameworks. Use `app.macos.library_in_resources`
+  to also supply a Resources copy. `workers_in_resources` moves Rust workers
+  to Resources. Signed Rust images must retain the source UUIDs for each architecture.
+* Under `[app.macos]`, set `plist` to a project template. Its executable and
+  identifier must match the recipe. `cargo_version` stamps both version fields.
+  `revision_key` stamps an existing string field with the checkout revision
+  or "unknown" outside Git. `minimum_system` sets the Rust, Swift and plist
+  deployment targets, with the process MACOSX_DEPLOYMENT_TARGET taking precedence.
+* `swift_version` and `frameworks` configure the Swift compiler. Each
+  `[[app.macos.helpers]]` entry has its own name, plist, Swift files and
+  frameworks. It can opt into `parse_as_library`, `warnings_as_errors` and
+  `inherit_branding` (parent name and icon, independent identity).
+* `resource_dirs` copies directory contents. `catalogs` maps locales to
+  JSON string dictionaries with matching keys. Set `require_localized_info`
+  to require an InfoPlist.strings file for each locale.
+* `signing_identity` selects a certificate or explicit `"-"` for ad hoc.
+  When set, a nonempty CODESIGN_IDENTITY overrides it. No fallback follows
+  signing failure. Without this setting the default is ad hoc. `entitlements`
+  applies to the host and Rust workers. Only build trusted source trees.
+* `test_identifier` runs `self_test` on a separately signed background copy
+  with access to the staged resources. Names in `test_state_env` receive a
+  temporary state directory. This isolates application state only when the
+  application honors those variables.
+
+### Cooperative deployment
+
+```toml
+[app.coordination]
+lock_directory = "Library/Application Support/Example/locks"
+flock = ["task.lock"]
+record_locks = ["writer.lock"]
+quit_notification = "org.example.demo.quit-if-idle"
 ```
 
-The first two commands are read-only. External verification compares the app
-signature and each declared Mach-O UUID and architecture against local build
-artifacts. This also works without a receipt. The third runs the trusted
-command from the explicit recipe, then audits its output. The external builder
-owns deployment, rollback and any application-specific production locks.
-An audit failure cannot undo side effects of an external command.
+The directory is relative to the real account home. Its last two directories
+must be private. Smart Build holds exclusive nonblocking flock and whole-file
+POSIX record locks from the deployment check through publication. Writers
+must use the same locks. A busy lock defers publication. If the host supports
+the notification, the CLI posts the prefix plus `.<pid>` and waits up to
+eight seconds. The application decides whether it can quit safely. A running
+helper prevents replacement. No processes are force-killed for installation.
+
+Existing projects with their own build command may still supply an explicit
+`--config` recipe with `[external]` and an image map. That builder owns
+deployment and rollback. Native recipes need no external command.
 
 ## Development
 

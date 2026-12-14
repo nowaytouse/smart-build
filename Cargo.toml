@@ -1,6 +1,6 @@
 [package]
 name = "smart-build"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Small CLI for incremental Cargo builds and verified local macOS app deployment"

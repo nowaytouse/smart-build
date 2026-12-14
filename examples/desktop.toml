@@ -1,0 +1,38 @@
+# A Rust workspace, native Swift host and independent auxiliary app.
+packages = ["worker"]
+bins = ["worker"]
+cdylib = "worker"
+target_dir = "target"
+
+[app]
+name = "Demo"
+identifier = "org.example.demo"
+swift = ["main.swift"]
+resources = ["icon.icns"]
+self_test = ["--self-test"]
+
+[app.macos]
+plist = "Info.plist"
+cargo_version = true
+revision_key = "Revision"
+minimum_system = "15.0"
+swift_version = "5"
+frameworks = ["Foundation"]
+workers_in_resources = true
+library_in_resources = true
+resource_dirs = ["Resources"]
+require_localized_info = true
+test_identifier = "org.example.demo.qa"
+test_state_env = ["DEMO_STATE"]
+
+[app.macos.catalogs]
+en = "en.json"
+ja = "ja.json"
+
+[[app.macos.helpers]]
+name = "Demo Writer"
+plist = "Writer.plist"
+swift = ["Writer.swift"]
+parse_as_library = true
+warnings_as_errors = true
+inherit_branding = true
