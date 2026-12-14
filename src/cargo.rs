@@ -19,11 +19,21 @@ fn collect(
     products: &mut Products,
     cached: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    cmd.args([
-        "--release",
-        "--locked",
-        "--message-format=json-render-diagnostics",
-    ]);
+    cmd.args(["--locked", "--message-format=json-render-diagnostics"]);
+    if cfg.offline {
+        cmd.arg("--offline");
+    }
+    if let Some(jobs) = cfg.jobs {
+        cmd.arg("--jobs").arg(jobs.to_string());
+    }
+    if !library {
+        if cfg.no_default_features {
+            cmd.arg("--no-default-features");
+        }
+        if !cfg.features.is_empty() {
+            cmd.arg("--features").arg(cfg.features.join(","));
+        }
+    }
     if let Some(dir) = &cfg.target_dir {
         cmd.arg("--target-dir").arg(dir);
     }
@@ -73,6 +83,7 @@ fn collect(
             {
                 component(name)?;
                 let path = PathBuf::from(msg["executable"].as_str().context("missing executable")?);
+                check_executable(&path)?;
                 ensure!(
                     products
                         .bins
@@ -100,12 +111,23 @@ fn collect(
     Ok(())
 }
 
-pub fn build(cfg: &Recipe, old: Option<&Receipt>, outputs: &mut Hashes) -> Result<Products> {
+pub fn build(
+    cfg: &Recipe,
+    opts: &Options,
+    old: Option<&Receipt>,
+    outputs: &mut Hashes,
+) -> Result<Products> {
     let mut products = Products::default();
     let mut cached = Vec::new();
     if cfg.app.as_ref().is_none_or(|a| a.swift.is_empty()) || !cfg.bins.is_empty() {
         let mut cmd = Command::new("cargo");
         cmd.arg("build");
+        if !opts.debug {
+            cmd.arg("--release");
+        }
+        if let Some(triple) = &opts.target {
+            cmd.arg("--target").arg(triple);
+        }
         for package in &cfg.packages {
             cmd.arg("-p").arg(package);
         }
@@ -123,7 +145,15 @@ pub fn build(cfg: &Recipe, old: Option<&Receipt>, outputs: &mut Hashes) -> Resul
     }
     if let Some(package) = &cfg.cdylib {
         collect(
-            Command::new("cargo").args(["rustc", "-p", package, "--lib", "--crate-type", "cdylib"]),
+            Command::new("cargo").args([
+                "rustc",
+                "--release",
+                "-p",
+                package,
+                "--lib",
+                "--crate-type",
+                "cdylib",
+            ]),
             cfg,
             true,
             &mut products,

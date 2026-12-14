@@ -19,6 +19,7 @@ mod guard;
 mod native;
 #[cfg(any(target_os = "macos", test))]
 mod publish;
+mod swiftpm;
 #[cfg(target_os = "macos")]
 mod uuid;
 
@@ -31,6 +32,12 @@ struct Options {
     /// Explicit trusted recipe, relative to the caller
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Target triple for a Cargo-only build, with an independent receipt per target
+    #[arg(long)]
+    target: Option<String>,
+    /// Use the development profile for a Cargo-only build
+    #[arg(long)]
+    debug: bool,
     /// Show build steps and changed inputs without executing them
     #[arg(long)]
     plan: bool,
@@ -56,9 +63,15 @@ struct Options {
 struct Recipe {
     bins: Vec<String>,
     packages: Vec<String>,
+    features: Vec<String>,
+    no_default_features: bool,
+    offline: bool,
+    jobs: Option<std::num::NonZeroUsize>,
+    swift_package: Option<swiftpm::Package>,
     target_dir: Option<PathBuf>,
     cdylib: Option<String>,
     inputs: Vec<PathBuf>,
+    env_inputs: Vec<String>,
     app: Option<Bundle>,
     external: Option<External>,
 }
@@ -68,6 +81,8 @@ struct Recipe {
 struct Bundle {
     name: String,
     identifier: String,
+    #[serde(default)]
+    executable: Option<String>,
     #[serde(default)]
     swift: Vec<PathBuf>,
     #[serde(default)]
@@ -88,6 +103,12 @@ struct Bundle {
     _coordination: Option<toml::Table>,
 }
 
+impl Bundle {
+    fn executable(&self) -> &str {
+        self.executable.as_deref().unwrap_or(&self.name)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct External {
@@ -99,6 +120,8 @@ struct External {
 type Hashes = BTreeMap<PathBuf, String>;
 #[derive(Serialize, Deserialize)]
 struct Receipt {
+    #[serde(default)]
+    executables: Vec<PathBuf>,
     inputs: Hashes,
     outputs: Hashes,
 }
@@ -123,6 +146,25 @@ fn relative(path: &Path) -> Result<()> {
         "expected a project-relative path: {}",
         path.display()
     );
+    Ok(())
+}
+
+fn check_executable(path: &Path) -> Result<()> {
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() > 0,
+        "invalid executable: {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            meta.permissions().mode() & 0o111 != 0,
+            "missing execute permission: {}",
+            path.display()
+        );
+    }
     Ok(())
 }
 
@@ -159,6 +201,12 @@ fn snapshot(paths: impl IntoIterator<Item = PathBuf>) -> Result<Hashes> {
 
 fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
     let mut paths = cfg.inputs.clone();
+    if cfg.swift_package.is_some() {
+        paths.extend([PathBuf::from("Package.swift"), "Sources".into()]);
+        if Path::new("Package.resolved").try_exists()? {
+            paths.push("Package.resolved".into());
+        }
+    }
     if paths.is_empty() {
         for p in [
             "Cargo.toml",
@@ -181,12 +229,34 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
     }
     for p in &paths {
         relative(p)?;
+        for parent in p
+            .ancestors()
+            .skip(1)
+            .take_while(|d| !d.as_os_str().is_empty())
+        {
+            ensure!(
+                parent.symlink_metadata()?.is_dir(),
+                "invalid input directory: {}",
+                parent.display()
+            );
+        }
     }
     paths.sort();
     paths.dedup();
     let mut hashes = snapshot(paths)?;
+    for key in &cfg.env_inputs {
+        ensure!(
+            !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid environment input"
+        );
+        let value = std::env::var_os(key).map_or_else(
+            || "unset".to_owned(),
+            |s| blake3::hash(s.as_encoded_bytes()).to_hex().to_string(),
+        );
+        hashes.insert(format!("<env:{key}>").into(), value);
+    }
     #[cfg(target_os = "macos")]
-    if cfg.app.as_ref().is_some_and(|a| !a.swift.is_empty()) {
+    if cfg.swift_package.is_some() || cfg.app.as_ref().is_some_and(|a| !a.swift.is_empty()) {
         hashes.insert("<swift-toolchain>".into(), app::swift_toolchain()?);
     }
     #[cfg(target_os = "macos")]
@@ -220,6 +290,9 @@ fn differences(label: &str, old: &Hashes, new: &Hashes) -> bool {
 
 fn verify_outputs(old: &Receipt) -> Result<()> {
     ensure!(!old.outputs.is_empty(), "empty output receipt");
+    for path in &old.executables {
+        check_executable(path)?;
+    }
     compare_files(&old.outputs)
 }
 fn compare_files(outputs: &Hashes) -> Result<()> {
@@ -252,6 +325,54 @@ fn main() -> Result<()> {
     };
     if let Some(dir) = &cfg.target_dir {
         relative(dir)?;
+        let mut prefix = PathBuf::new();
+        for c in dir.components() {
+            prefix.push(c);
+            match prefix.symlink_metadata() {
+                Ok(m) => ensure!(m.is_dir(), "unsafe target directory: {}", prefix.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    if cfg.external.is_some() || cfg.swift_package.is_some() {
+        ensure!(
+            cfg.app.is_none()
+                && cfg.bins.is_empty()
+                && cfg.packages.is_empty()
+                && cfg.features.is_empty()
+                && !cfg.no_default_features
+                && !cfg.offline
+                && cfg.target_dir.is_none()
+                && cfg.cdylib.is_none()
+                && !opts.debug
+                && opts.target.is_none(),
+            "Cargo settings cannot be combined with a Swift package or external build"
+        );
+    }
+    if let Some(package) = &cfg.swift_package {
+        ensure!(cfg.external.is_none(), "choose one build backend");
+        package.validate()?;
+    }
+    ensure!(
+        !opts.debug || cfg.app.is_none(),
+        "--debug is for Cargo-only builds"
+    );
+    if let Some(target) = &opts.target {
+        ensure!(cfg.app.is_none(), "--target is for Cargo-only builds");
+        component(target)?;
+        ensure!(
+            target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+            "invalid target triple"
+        );
+    }
+    for feature in &cfg.features {
+        ensure!(
+            !feature.is_empty() && !feature.starts_with('-') && !feature.contains([',', ' ', '\n']),
+            "invalid Cargo feature"
+        );
     }
     for name in cfg.bins.iter().chain(&cfg.packages).chain(&cfg.cdylib) {
         component(name)?;
@@ -262,10 +383,7 @@ fn main() -> Result<()> {
     );
     if let Some(ext) = &cfg.external {
         ensure!(
-            cfg.app.is_none()
-                && cfg.bins.is_empty()
-                && cfg.packages.is_empty()
-                && cfg.target_dir.is_none()
+            cfg.jobs.is_none()
                 && !cfg.inputs.is_empty()
                 && !ext.command.is_empty()
                 && !ext.images.is_empty(),
@@ -276,11 +394,15 @@ fn main() -> Result<()> {
             relative(p)?;
         }
     } else if let Some(a) = &cfg.app {
+        component(a.executable())?;
         ensure!(
             !a.name.is_empty()
                 && a.name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                && a.executable()
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
                 && !a.identifier.is_empty()
                 && a.identifier
                     .bytes()
@@ -288,13 +410,15 @@ fn main() -> Result<()> {
             "invalid app name or identifier"
         );
         ensure!(
-            !a.swift.is_empty() || cfg.bins.len() == 1,
-            "Rust app requires exactly one bin"
+            !a.swift.is_empty()
+                || cfg.bins.len() == 1
+                || cfg.bins.iter().any(|bin| bin == a.executable()),
+            "Rust app needs a single bin or one matching app.executable"
         );
         #[cfg(target_os = "macos")]
         {
             a.coordination.validate()?;
-            a.macos.validate(a, cfg.cdylib.is_some())?;
+            a.macos.validate(a, &cfg)?;
         }
         for path in a.swift.iter().chain(&a.resources) {
             relative(path)?;
@@ -338,6 +462,12 @@ fn main() -> Result<()> {
         format!("app-{}.json", app.name)
     } else if cfg.external.is_some() {
         "external.json".into()
+    } else if opts.debug {
+        format!("dev-{}.json", opts.target.as_deref().unwrap_or("default"))
+    } else if let Some(target) = &opts.target {
+        format!("receipt-{target}.json")
+    } else if cfg.swift_package.is_some() {
+        "swift-package.json".into()
     } else {
         "receipt.json".into()
     });
@@ -389,7 +519,13 @@ fn main() -> Result<()> {
         if previous.is_none() {
             println!("No prior build receipt");
         }
-        if let Some(e) = &cfg.external {
+        if let Some(package) = &cfg.swift_package {
+            println!(
+                "SwiftPM release: {} ({} resources)",
+                package.product,
+                package.resources.len()
+            );
+        } else if let Some(e) = &cfg.external {
             println!(
                 "Project builder: {} then verify {} images",
                 e.command[0],
@@ -397,11 +533,32 @@ fn main() -> Result<()> {
             );
         } else if cfg.app.as_ref().is_none_or(|a| a.swift.is_empty()) || !cfg.bins.is_empty() {
             let targets = if cfg.bins.is_empty() {
-                "all default package binaries".into()
+                if cfg.packages.is_empty() {
+                    "all default package binaries".into()
+                } else {
+                    format!("all binaries in {}", cfg.packages.join(", "))
+                }
             } else {
                 cfg.bins.join(", ")
             };
-            println!("Cargo release --locked: {targets} (Cargo decides freshness)");
+            let profile = if opts.debug { "dev" } else { "release" };
+            println!("Cargo {profile} --locked: {targets} (Cargo decides freshness)");
+            if !cfg.features.is_empty()
+                || cfg.no_default_features
+                || cfg.offline
+                || cfg.jobs.is_some()
+            {
+                println!(
+                    "features: {} | defaults: {} | offline: {} | jobs: {}",
+                    cfg.features.join(","),
+                    !cfg.no_default_features,
+                    cfg.offline,
+                    cfg.jobs.map_or_else(|| "Cargo".into(), |n| n.to_string())
+                );
+            }
+            if let Some(target) = &opts.target {
+                println!("Cargo target: {target}");
+            }
         }
         if let Some(lib) = &cfg.cdylib {
             println!("Cargo cdylib: {lib}");
@@ -440,7 +597,9 @@ fn main() -> Result<()> {
     }
 
     let mut outputs = Hashes::new();
-    if let Some(e) = &cfg.external {
+    if let Some(package) = &cfg.swift_package {
+        outputs = package.build(cfg.jobs)?;
+    } else if let Some(e) = &cfg.external {
         ensure!(
             opts.config.is_some(),
             "explicit --config required to run a trusted external builder"
@@ -457,7 +616,7 @@ fn main() -> Result<()> {
             outputs.extend(snapshot([e.bundle.clone()])?);
         }
     } else {
-        let artifacts = cargo::build(&cfg, previous.as_ref(), &mut outputs)?;
+        let artifacts = cargo::build(&cfg, &opts, previous.as_ref(), &mut outputs)?;
         if let Some(a) = &cfg.app {
             #[cfg(not(target_os = "macos"))]
             anyhow::bail!("{} requires macOS", a.name);
@@ -495,9 +654,20 @@ fn main() -> Result<()> {
 
 fn save(receipt: &Path, inputs: &Hashes, outputs: &Hashes) -> Result<()> {
     ensure!(!outputs.is_empty(), "no build outputs");
+    #[cfg(unix)]
+    let mut executables = Vec::<&Path>::new();
+    #[cfg(unix)]
+    for path in outputs.keys() {
+        use std::os::unix::fs::PermissionsExt;
+        if path.symlink_metadata()?.permissions().mode() & 0o111 != 0 {
+            executables.push(path);
+        }
+    }
+    #[cfg(not(unix))]
+    let executables: Vec<&Path> = Vec::new();
     persist(
         receipt,
-        &serde_json::json!({"inputs":inputs,"outputs":outputs}),
+        &serde_json::json!({"inputs":inputs,"outputs":outputs,"executables":executables}),
     )?;
     println!("Build verified. Receipt: {}", receipt.display());
     Ok(())

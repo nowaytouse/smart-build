@@ -7,6 +7,11 @@ use serde_json::Value;
 #[serde(default, deny_unknown_fields)]
 pub struct Mac {
     pub plist: Option<PathBuf>,
+    pub icon_png: Option<PathBuf>,
+    pub version_manifest: Option<PathBuf>,
+    pub full_revision: bool,
+    pub worker_names: BTreeMap<String, String>,
+    pub resource_map: BTreeMap<PathBuf, PathBuf>,
     pub entitlements: Option<PathBuf>,
     pub signing_identity: Option<String>,
     pub minimum_system: Option<String>,
@@ -66,19 +71,23 @@ fn replace(path: &Path, key: &str, value: &str) -> Result<()> {
         .arg(path))
 }
 
-fn revision() -> Result<String> {
+fn revision(full: bool) -> Result<String> {
     if !Path::new(".git").try_exists()? {
         return Ok("unknown".into());
     }
     let out = Command::new("git")
-        .args(["rev-parse", "--short=12", "HEAD"])
+        .args([
+            "rev-parse",
+            if full { "--verify" } else { "--short=12" },
+            "HEAD",
+        ])
         .output()?;
     ensure!(out.status.success(), "cannot determine Git revision");
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
-fn version() -> Result<String> {
-    let m = fs::read_to_string("Cargo.toml")?.parse::<toml::Table>()?;
+fn version(manifest: &Path) -> Result<String> {
+    let m = fs::read_to_string(manifest)?.parse::<toml::Table>()?;
     let from = |p: &toml::Value| p.get("version")?.as_str().map(str::to_owned);
     m.get("package")
         .and_then(from)
@@ -92,6 +101,9 @@ impl Mac {
             .plist
             .iter()
             .chain(&self.entitlements)
+            .chain(&self.icon_png)
+            .chain(&self.version_manifest)
+            .chain(self.resource_map.values())
             .chain(&self.resource_dirs)
             .chain(self.catalogs.values())
             .cloned()
@@ -106,9 +118,9 @@ impl Mac {
         paths
     }
 
-    pub fn validate(&self, a: &Bundle, has_library: bool) -> Result<()> {
+    pub fn validate(&self, a: &Bundle, cfg: &Recipe) -> Result<()> {
         ensure!(
-            has_library || !self.library_in_resources,
+            cfg.cdylib.is_some() || !self.library_in_resources,
             "library_in_resources requires cdylib"
         );
         ensure!(
@@ -118,6 +130,25 @@ impl Mac {
                     || self.minimum_system.is_some()),
             "stamping requires a plist template"
         );
+        ensure!(
+            !self.full_revision || self.revision_key.is_some(),
+            "full_revision needs revision_key"
+        );
+        ensure!(
+            self.plist.is_some() || (self.icon_png.is_none() && self.version_manifest.is_none()),
+            "icon and version check need a plist"
+        );
+        for key in self.resource_map.keys() {
+            relative(key)?;
+        }
+        for (bin, name) in &self.worker_names {
+            ensure!(
+                cfg.bins.contains(bin)
+                    && (!a.swift.is_empty() || (cfg.bins.len() > 1 && bin != a.executable())),
+                "not a worker: {bin}"
+            );
+            component(name)?;
+        }
         for p in self.paths() {
             relative(&p)?;
         }
@@ -185,7 +216,7 @@ impl Mac {
 
     pub fn stamp_inputs(&self, hashes: &mut Hashes) -> Result<()> {
         if self.revision_key.is_some() {
-            hashes.insert("<revision>".into(), revision()?);
+            hashes.insert("<revision>".into(), revision(self.full_revision)?);
         }
         if let Some(v) = self.minimum()? {
             hashes.insert("<macos-target>".into(), v);
@@ -260,13 +291,13 @@ impl Mac {
 
     fn stamp(&self, path: &Path) -> Result<()> {
         if self.cargo_version {
-            let v = version()?;
+            let v = version(Path::new("Cargo.toml"))?;
             for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
                 replace(path, key, &v)?;
             }
         }
         if let Some(key) = &self.revision_key {
-            replace(path, key, &revision()?)?;
+            replace(path, key, &revision(self.full_revision)?)?;
         }
         if let Some(min) = self.minimum()? {
             replace(path, "LSMinimumSystemVersion", &min)?;
@@ -286,21 +317,58 @@ impl Mac {
                     r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>{0}</string>
-<key>CFBundleName</key><string>{0}</string>
+<key>CFBundleName</key><string>{2}</string>
 <key>CFBundleIdentifier</key><string>{1}</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>"#,
-                    a.name, a.identifier
+                    a.executable(),
+                    a.identifier,
+                    a.name
                 ),
             )?;
         }
         let info = plist(&dest)?;
         ensure!(
             string(&info, "CFBundleIdentifier")? == a.identifier
-                && string(&info, "CFBundleExecutable")? == a.name,
+                && string(&info, "CFBundleExecutable")? == a.executable(),
             "unexpected bundle identity or executable"
         );
+        if let Some(manifest) = &self.version_manifest {
+            ensure!(
+                string(&info, "CFBundleShortVersionString")? == version(manifest)?,
+                "bundle version differs from {}",
+                manifest.display()
+            );
+        }
+        if let Some(source) = &self.icon_png {
+            let icon = string(&info, "CFBundleIconFile")?;
+            component(icon)?;
+            let stem = icon.strip_suffix(".icns").unwrap_or(icon);
+            component(stem)?;
+            let path = contents.join("Resources").join(format!("{stem}.icns"));
+            ensure!(!path.try_exists()?, "duplicate app icon");
+            let scratch = tempfile::tempdir_in(STATE)?;
+            let set = scratch.path().join("AppIcon.iconset");
+            fs::create_dir(&set)?;
+            for size in [16, 32, 128, 256, 512] {
+                for scale in [1, 2] {
+                    let pixels = (size * scale).to_string();
+                    let suffix = if scale == 2 { "@2x" } else { "" };
+                    run(Command::new("/usr/bin/sips")
+                        .args(["-z", &pixels, &pixels])
+                        .arg(Path::new(".").join(source))
+                        .arg("--out")
+                        .arg(set.join(format!("icon_{size}x{size}{suffix}.png")))
+                        .stdout(Stdio::null()))?;
+                }
+            }
+            run(Command::new("/usr/bin/iconutil")
+                .args(["-c", "icns", "-o"])
+                .arg(&path)
+                .arg(&set))?;
+            ensure!(path.metadata()?.len() > 0, "empty generated icon");
+        }
         if let Some(path) = &self.entitlements {
             run(Command::new("/usr/bin/plutil")
                 .args(["-lint", "--"])
@@ -354,11 +422,20 @@ impl Mac {
     }
 
     pub fn resources(&self, root: &Path) -> Result<()> {
-        for dir in &self.resource_dirs {
+        let mapped = self
+            .resource_map
+            .iter()
+            .map(|(dest, src)| (src, root.join(dest)));
+        let merged = self.resource_dirs.iter().map(|dir| (dir, root.to_owned()));
+        for (dir, destination) in merged.chain(mapped) {
             for entry in WalkDir::new(dir).follow_root_links(false) {
                 let entry = entry?;
                 let src = entry.path();
-                let dest = root.join(src.strip_prefix(dir)?);
+                let dest = if entry.depth() == 0 {
+                    destination.clone()
+                } else {
+                    destination.join(src.strip_prefix(dir)?)
+                };
                 if entry.file_type().is_dir() {
                     fs::create_dir_all(dest)?;
                 } else {
@@ -367,6 +444,14 @@ impl Mac {
                         "invalid or duplicate resource: {}",
                         src.display()
                     );
+                    if entry.depth() == 0 {
+                        ensure!(
+                            src.metadata()?.len() > 0,
+                            "empty required resource: {}",
+                            src.display()
+                        );
+                        fs::create_dir_all(dest.parent().context("resource has no parent")?)?;
+                    }
                     fs::copy(src, dest)?;
                 }
             }

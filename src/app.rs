@@ -71,7 +71,18 @@ fn owned(path: &Path, old: Option<&Receipt>) -> Result<bool> {
 pub fn verify_managed(a: &Bundle, old: &Receipt) -> Result<()> {
     let path = PathBuf::from(format!("{}.app", a.name));
     ensure!(owned(&path, Some(old))?, "managed app missing");
+    verify_executables(&path, a, old)?;
     verify(&path)
+}
+
+fn verify_executables(path: &Path, a: &Bundle, old: &Receipt) -> Result<()> {
+    check_executable(&path.join("Contents/MacOS").join(a.executable()))?;
+    for exe in &old.executables {
+        if exe.starts_with(path) {
+            check_executable(exe)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn swift_toolchain() -> Result<String> {
@@ -132,7 +143,7 @@ fn test(a: &Bundle, staged: &Path, host: &Path) -> Result<()> {
         let qa = temp.join("Test.app");
         let contents = qa.join("Contents");
         fs::create_dir_all(contents.join("MacOS"))?;
-        exe = contents.join("MacOS").join(&a.name);
+        exe = contents.join("MacOS").join(a.executable());
         fs::copy(host, &exe)?;
         let info = contents.join("Info.plist");
         fs::copy(staged.join("Contents/Info.plist"), &info)?;
@@ -184,29 +195,43 @@ fn assemble(
     let resources = contents.join("Resources");
     fs::create_dir_all(&macos)?;
     fs::create_dir(&resources)?;
-    let host = macos.join(&a.name);
+    let host = macos.join(a.executable());
     let mac = &a.macos;
-    if a.swift.is_empty() {
-        fs::copy(
-            products.bins.values().next().context("missing Rust host")?,
-            &host,
-        )?;
+    let rust_host = if a.swift.is_empty() {
+        let (name, source) = if products.bins.len() == 1 {
+            products
+                .bins
+                .first_key_value()
+                .context("missing Rust host")?
+        } else {
+            products
+                .bins
+                .get_key_value(a.executable())
+                .context("missing named Rust host")?
+        };
+        fs::copy(source, &host)?;
+        Some((name, source))
     } else {
         if let Some(dest) = reuse {
             verify(dest)?;
-            fs::copy(dest.join("Contents/MacOS").join(&a.name), &host)?;
+            fs::copy(dest.join("Contents/MacOS").join(a.executable()), &host)?;
             println!("cached: Swift host");
         } else {
             mac.compile(&host, &a.swift, None)?;
         }
-        let location = if mac.workers_in_resources {
-            &resources
-        } else {
-            &macos
-        };
-        for (name, path) in &products.bins {
-            install_binary(a, path, &location.join(name), true)?;
+        None
+    };
+    let location = if mac.workers_in_resources {
+        &resources
+    } else {
+        &macos
+    };
+    for (name, path) in &products.bins {
+        if rust_host.is_some_and(|(bin, _)| bin == name) {
+            continue;
         }
+        let filename = mac.worker_names.get(name).unwrap_or(name);
+        install_binary(a, path, &location.join(filename), true)?;
     }
     if let Some(path) = &products.library {
         let name = path.file_name().context("invalid cdylib name")?;
@@ -229,6 +254,10 @@ fn assemble(
     mac.resources(&resources)?;
     mac.install_plist(a, &contents)?;
     mac.sign(staged, true)?;
+    check_executable(&host)?;
+    if let Some((_, source)) = rust_host {
+        check_image(source, &host)?;
+    }
     verify(staged)?;
     test(a, staged, &host)?;
     verify(staged)
@@ -260,7 +289,7 @@ pub fn deploy(
         let info = native::plist(&dest.join("Contents/Info.plist"))?;
         ensure!(
             native::string(&info, "CFBundleIdentifier")? == a.identifier
-                && native::string(&info, "CFBundleExecutable")? == a.name,
+                && native::string(&info, "CFBundleExecutable")? == a.executable(),
             "refusing to adopt unrelated bundle"
         );
         Some(snapshot([dest.clone()])?)
@@ -278,6 +307,7 @@ pub fn deploy(
                 })
         })
     {
+        verify_executables(&dest, a, old.context("missing prior receipt")?)?;
         verify(&dest)?;
         current()?;
         println!("App unchanged: {}", dest.display());

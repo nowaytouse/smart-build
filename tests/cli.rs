@@ -5,6 +5,7 @@ fn cli(root: &Path, args: &[&str], success: bool) -> String {
         .current_dir(root)
         .args(args)
         .env_remove("CARGO_TARGET_DIR")
+        .env_remove("SYNTHETIC_VERSION")
         .env_remove("CODESIGN_IDENTITY")
         .env("CARGO_NET_OFFLINE", "true")
         .output()
@@ -347,4 +348,111 @@ fn invalid_signing_identity_and_racing_source_keep_prior_app() {
     assert!(cli(root, &[], false).contains("inputs changed"));
     assert_eq!(before, fs::read(host).unwrap());
     cli(root, &["--verify"], true);
+}
+
+#[test]
+fn cargo_features_and_target_have_a_separate_verified_receipt() {
+    let tmp = project();
+    let root = tmp.path();
+    fs::write(root.join("Cargo.toml"),
+        "[package]\nname='worker'\nversion='0.1.0'\nedition='2021'\n[features]\ndefault=['other']\nother=[]\ndesktop=[]\n").unwrap();
+    fs::write(root.join("src/main.rs"),
+        "#[cfg(any(feature=\"other\",not(feature=\"desktop\")))] compile_error!(\"wrong features\"); fn main(){}").unwrap();
+    fs::write(
+        root.join("SmartBuild.toml"),
+        "env_inputs=['SYNTHETIC_VERSION']\nfeatures=['desktop']\nno_default_features=true\noffline=true\njobs=1\ntarget_dir='target'",
+    )
+    .unwrap();
+    let version = Command::new("rustc").arg("-vV").output().unwrap();
+    let text = String::from_utf8(version.stdout).unwrap();
+    let host = text.lines().find_map(|s| s.strip_prefix("host: ")).unwrap();
+    cli(root, &["--target", "../invalid"], false);
+    cli(root, &["--debug"], true);
+    cli(root, &["--debug", "--check"], true);
+    let changed = Command::new(env!("CARGO_BIN_EXE_smart-build"))
+        .current_dir(root)
+        .args(["--debug", "--check"])
+        .env("SYNTHETIC_VERSION", "DIFFERENT_TEST_VALUE")
+        .output()
+        .unwrap();
+    assert!(!changed.status.success());
+    let receipt = fs::read_to_string(root.join(".smart-build/dev-default.json")).unwrap();
+    assert!(receipt.contains("env:SYNTHETIC_VERSION"));
+    assert!(
+        root.join("target/debug")
+            .join(format!("worker{}", std::env::consts::EXE_SUFFIX))
+            .is_file()
+    );
+    cli(root, &["--target", host], true);
+    cli(root, &["--target", host, "--check"], true);
+    cli(root, &["--check"], false);
+    let bin = root
+        .join("target")
+        .join(host)
+        .join("release")
+        .join(format!("worker{}", std::env::consts::EXE_SUFFIX));
+    assert!(bin.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o600)).unwrap();
+        cli(root, &["--target", host, "--verify"], false);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn rust_host_workers_and_mapped_resources_share_the_publication_guard() {
+    let tmp = project();
+    let root = tmp.path();
+    fs::create_dir(root.join("src/bin")).unwrap();
+    fs::write(root.join("src/bin/engine.rs"), "fn main(){}").unwrap();
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::write(root.join("assets/label"), "sample").unwrap();
+    let config = root.join("SmartBuild.toml");
+    let recipe = "bins=['worker','engine']\n[app]\nname='Demo'\nexecutable='worker'\nidentifier='test.demo'\n[app.macos]\nworkers_in_resources=true\n[app.macos.worker_names]\nengine='aux'\n[app.macos.resource_map]\n'nested/assets'='assets'\n'custom/label'='assets/label'\n";
+    fs::write(&config, recipe).unwrap();
+    cli(root, &[], true);
+    let contents = root.join("Demo.app/Contents");
+    assert!(contents.join("MacOS/worker").is_file());
+    assert!(contents.join("Resources/aux").is_file());
+    for dest in ["nested/assets/label", "custom/label"] {
+        assert_eq!(
+            fs::read_to_string(contents.join("Resources").join(dest)).unwrap(),
+            "sample"
+        );
+    }
+    cli(root, &["--check"], true);
+    fs::write(&config, recipe.replace("custom/label", "../escape")).unwrap();
+    cli(root, &["--plan"], false);
+    fs::write(&config, recipe.replace("custom/label", "aux")).unwrap();
+    assert!(cli(root, &[], false).contains("duplicate"));
+    fs::write(config, recipe).unwrap();
+    cli(root, &["--check"], true);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn swift_product_checks_sources_and_required_resources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("Sources/Tiny")).unwrap();
+    fs::write(root.join("Package.swift"), "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"Tiny\", targets: [.executableTarget(name: \"Tiny\")])").unwrap();
+    let source = root.join("Sources/Tiny/main.swift");
+    fs::write(&source, "print(42)").unwrap();
+    fs::write(
+        root.join("SmartBuild.toml"),
+        "jobs=1\n[swift_package]\nproduct='Tiny'",
+    )
+    .unwrap();
+    cli(root, &[], true);
+    cli(root, &["--check"], true);
+    fs::write(source, "print(43)").unwrap();
+    cli(root, &["--check"], false);
+    fs::write(
+        root.join("SmartBuild.toml"),
+        "[swift_package]\nproduct='Tiny'\nresources=['missing.json']",
+    )
+    .unwrap();
+    cli(root, &[], false);
 }

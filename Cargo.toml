@@ -1,9 +1,9 @@
 [package]
 name = "smart-build"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
-description = "Small CLI for incremental Cargo builds and verified local macOS app deployment"
+description = "Incremental Cargo and SwiftPM builds with verified local macOS app deployment"
 repository = "https://github.com/nowaytouse/smart-build"
 publish = false
 

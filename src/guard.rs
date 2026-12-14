@@ -159,7 +159,7 @@ fn active_processes(root: &Path) -> Result<Vec<(i32, PathBuf)>> {
 
 pub fn idle(path: &Path, app: &Bundle) -> Result<()> {
     let root = path.canonicalize()?;
-    let host = root.join("Contents/MacOS").join(&app.name);
+    let host = root.join("Contents/MacOS").join(app.executable());
     let mut notified = std::collections::HashSet::new();
     let start = Instant::now();
     loop {

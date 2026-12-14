@@ -1,6 +1,6 @@
 # Smart Build
 
-A CLI for incremental Cargo builds and verified local macOS app deployment.
+A CLI for incremental Cargo and SwiftPM builds with verified local macOS app deployment.
 It uses Cargo's artifact messages, assembles optional Rust or Swift hosts, and
 checks the installed bundle before retiring the previous one. No background service.
 
@@ -16,12 +16,24 @@ smart-build
 smart-build --check
 ```
 
+For a team, commit the tested 40-character Git revision in `SmartBuild.lock`.
+Install once per revision. Use the same command on clean CI runners.
+
+```sh
+cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$(cat SmartBuild.lock)" smart-build
+```
+
+The lock selects the install revision. The CLI does not download or switch its own
+version at runtime. Include the lock in `inputs` to detect changes.
+
 Run in a trusted project, or pass its directory as a positional argument.
 By default Cargo runs a locked release build of binary targets. Commit a
 Cargo.lock first. Cargo controls compilation and dependency freshness.
 
 | Command | Contract |
 | --- | --- |
+| `smart-build --target <triple>` | Build Cargo binaries for one target. Repeat the same option for checks. |
+| `smart-build --debug` | Build Cargo binaries with the dev profile. Each profile and target has a separate receipt. |
 | `smart-build --plan` | Report declared input differences and planned steps without compiling or deploying. |
 | `smart-build` | Build, then write a local receipt only after success. |
 | `smart-build --verify` | Check recorded binaries or the managed app on disk. No claim about source freshness or a running process. |
@@ -81,6 +93,27 @@ A failed post-swap check triggers rollback. On publication error inspect the
 reported staging directory. After a crash keep both copies and receipts until
 you have checked the installed version.
 
+## Build inputs
+
+For Cargo, select `packages`, `bins`, `features`, `no_default_features`,
+`offline` and a positive `jobs` limit as needed. Omitting `bins` builds all
+binaries of the selected packages. Feature choices apply to binaries.
+Declare build-time environment names such as `env_inputs = ["APP_VERSION"]`
+to detect changes without logging the values. Exclude secrets. Changing a
+receipt input cannot force a build system to recompile an undeclared dependency.
+
+A Swift package uses the release product and the directory reported by
+SwiftPM. A checked-in Package.resolved disables automatic resolution.
+The tool tracks Package.swift, Sources and the optional lock automatically.
+Require individual resource files relative to the product directory.
+
+```toml
+jobs = 2
+[swift_package]
+product = "Demo"
+resources = ["Demo_Demo.bundle/Contents/Resources/en.json"]
+```
+
 ## Native macOS configuration
 
 [The tested example](examples/desktop.toml) uses one Rust package for a
@@ -93,6 +126,14 @@ worker and a dynamic library with a Swift host and a nested writer app.
   The library goes into Frameworks. Use `app.macos.library_in_resources`
   to also supply a Resources copy. `workers_in_resources` moves Rust workers
   to Resources. Signed Rust images must retain the source UUIDs for each architecture.
+* `app.executable` defaults to the bundle name. For multiple Rust binaries
+  without a Swift host, match the host bin name and list any installed worker
+  aliases in `app.macos.worker_names`. For example, `{ engine = "helper" }`.
+* `app.macos.resource_map` maps each destination below Resources to a project
+  file or directory. Use explicit files to limit what ships. `icon_png` renders
+  a macOS icon set named by CFBundleIconFile. `version_manifest` checks the
+  plist short version against a Cargo manifest without changing the build number.
+  Set `full_revision = true` with `revision_key` for a full Git revision.
 * Under `[app.macos]`, set `plist` to a project template. Its executable and
   identifier must match the recipe. `cargo_version` stamps both version fields.
   `revision_key` stamps an existing string field with the checkout revision
