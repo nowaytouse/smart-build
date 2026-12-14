@@ -11,6 +11,7 @@ jobs:
         include:
           - {name: macos, os: macos-15}
           - {name: windows, os: windows-latest}
+          - {name: linux, os: ubuntu-latest}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
@@ -25,5 +26,12 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
-      - run: target/release/smart-build --plan
+      - name: Verify the built CLI and enforce its revision
         shell: bash
+        run: |
+          cli=target/release/smart-build
+          if [[ "$RUNNER_OS" == "Windows" ]]; then cli="$cli.exe"; fi
+          "$cli" --version | grep -F "$GITHUB_SHA"
+          printf '%s\n' "$GITHUB_SHA" > SmartBuild.lock
+          "$cli" --plan
+          "$cli" --verify-binary "$cli" --target "$(rustc -vV | sed -n 's/^host: //p')"

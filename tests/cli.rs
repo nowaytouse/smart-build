@@ -312,6 +312,43 @@ if Bundle.main.bundleIdentifier != "org.example.demo.qa"
     assert!(root.join(retained).join("Contents/MacOS/Demo").is_file());
     cli(root, &["--check"], true);
     cli(root, &["--adopt"], false);
+    fs::write(root.join("Resources/data"), "updated").unwrap();
+    let log = cli(root, &[], true);
+    assert!(
+        log.contains("cached: Swift host")
+            && log.contains("cached: Swift <swift-helper:Demo Writer>"),
+        "{log}"
+    );
+    assert_eq!(
+        fs::read_to_string(contents.join("Resources/data")).unwrap(),
+        "updated"
+    );
+    fs::write(
+        root.join("Writer.swift"),
+        "@main struct Writer { static func main() { print(1) } }",
+    )
+    .unwrap();
+    let log = cli(root, &[], true);
+    assert!(
+        log.contains("cached: Swift host")
+            && log.contains("Compiling Swift:")
+            && !log.contains("cached: Swift <swift-helper"),
+        "{log}"
+    );
+    let recipe = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        recipe.replace(
+            "frameworks = [\"Foundation\"]",
+            "frameworks = [\"Foundation\", \"AppKit\"]",
+        ),
+    )
+    .unwrap();
+    let log = cli(root, &[], true);
+    assert!(
+        !log.contains("cached: Swift host") && log.contains("cached: Swift <swift-helper"),
+        "{log}"
+    );
     let info = root.join("Resources/ja.lproj/InfoPlist.strings");
     let saved = fs::read(&info).unwrap();
     fs::remove_file(&info).unwrap();
@@ -459,4 +496,174 @@ fn swift_product_checks_sources_and_required_resources() {
     )
     .unwrap();
     cli(root, &[], false);
+}
+
+#[test]
+fn revision_pin_checked_before_any_work_including_nested_workspaces() {
+    let tmp = project();
+    let root = tmp.path();
+    let nested = root.join("worker");
+    fs::create_dir(&nested).unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    let pin = root.join("SmartBuild.lock");
+    for value in ["main", "0123456789abcdef0123456789abcdef01234567", ""] {
+        fs::write(&pin, value).unwrap();
+        for args in [&[][..], &["--check"], &["--verify"], &["--plan"]] {
+            let log = cli(&nested, args, false);
+            assert!(
+                log.contains("SmartBuild.lock") || log.contains("revision mismatch"),
+                "{log}"
+            );
+        }
+        assert!(!nested.join(".smart-build").exists());
+    }
+    let revision = env!("SMART_BUILD_REVISION");
+    assert!(cli(root, &["--version"], true).contains(revision));
+    if revision.len() == 40 {
+        fs::write(&pin, format!("{revision}\r\n")).unwrap();
+        cli(root, &[], true);
+        cli(root, &["--check"], true);
+        fs::remove_file(pin).unwrap();
+        assert!(cli(root, &[], false).contains("removed"));
+    }
+}
+
+#[test]
+fn verify_binary_rejects_foreign_format_and_cpu() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let bin = env!("CARGO_BIN_EXE_smart-build");
+    let host = env!("BUILD_TARGET");
+    let cpu = if host.starts_with("aarch64") {
+        "x86_64"
+    } else {
+        "aarch64"
+    };
+    let wrong_cpu = format!("{cpu}-{}", host.split_once('-').unwrap().1);
+    let wrong_os = if host.contains("windows") {
+        "x86_64-apple-darwin"
+    } else {
+        "x86_64-pc-windows-msvc"
+    };
+    for target in [host, &wrong_cpu, wrong_os] {
+        cli(
+            root,
+            &["--verify-binary", bin, "--target", target],
+            target == host,
+        );
+    }
+    fs::write(root.join("bad.exe"), "MZ").unwrap();
+    cli(
+        root,
+        &["--target", host, "--verify-binary", "bad.exe"],
+        false,
+    );
+    assert!(!root.join(".smart-build").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn universal_images_require_real_matching_slices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("main.c"), "int main(void) {return 0;}").unwrap();
+    assert!(
+        Command::new("xcrun")
+            .args([
+                "clang", "-arch", "x86_64", "-arch", "arm64", "main.c", "-o", "dual"
+            ])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for target in ["x86_64-apple-darwin", "aarch64-apple-darwin"] {
+        cli(root, &["--verify-binary", "dual", "--target", target], true);
+    }
+    let mut bytes = fs::read(root.join("dual")).unwrap();
+    let offset = u32::from_be_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    bytes[offset] ^= 0xff;
+    fs::write(root.join("dual"), bytes).unwrap();
+    cli(
+        root,
+        &["--verify-binary", "dual", "--target", "x86_64-apple-darwin"],
+        false,
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn interrupted_swap_reconciles_only_proven_bundles() {
+    let tmp = project();
+    let root = tmp.path();
+    let app = root.join("Demo.app");
+    let state = root.join(".smart-build");
+    let pending = state.join("pending-Demo.json");
+    let stage = state.join("candidate-Test01/Demo.app");
+    fs::write(
+        root.join("SmartBuild.toml"),
+        "bins=['worker']\n[app]\nname='Demo'\nidentifier='test.demo'",
+    )
+    .unwrap();
+    cli(root, &[], true);
+    let receipt = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(state.join("app-Demo.json")).unwrap()).unwrap()
+    };
+    let installed = || {
+        receipt()["outputs"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.starts_with("Demo.app/"))
+            .map(|(p, v)| (p.clone(), v.clone()))
+            .collect::<serde_json::Map<_, _>>()
+    };
+    let before = receipt();
+    let old = installed();
+    fs::create_dir(stage.parent().unwrap()).unwrap();
+    fs::rename(&app, &stage).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main(){println!(\"new\");}").unwrap();
+    cli(root, &[], true);
+    let new = installed();
+    assert_ne!(old, new);
+    let journal = serde_json::to_vec(
+        &serde_json::json!({"candidate":"candidate-Test01","previous":old,"next":new}),
+    )
+    .unwrap();
+    fs::write(&pending, &journal).unwrap();
+    assert!(cli(root, &["--check"], false).contains("interrupted"));
+    assert!(pending.exists());
+    assert!(cli(root, &[], true).contains("Recovered committed"));
+    assert!(stage.exists() && !pending.exists());
+
+    fs::write(
+        state.join("app-Demo.json"),
+        serde_json::to_vec(&before).unwrap(),
+    )
+    .unwrap();
+    fs::write(&pending, &journal).unwrap();
+    fs::write(stage.join("unexpected"), "preserve").unwrap();
+    assert!(cli(root, &[], false).contains("conflicting files"));
+    assert!(pending.exists() && app.exists() && stage.join("unexpected").exists());
+    fs::remove_file(stage.join("unexpected")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main( {").unwrap();
+    assert!(cli(root, &[], false).contains("Rolled back interrupted"));
+    assert!(!pending.exists());
+    cli(root, &["--verify"], true);
+    fs::write(&pending, &journal).unwrap();
+    assert!(cli(root, &[], false).contains("Previous installation is intact"));
+    assert!(!pending.exists() && stage.exists());
+
+    fs::remove_file(state.join("app-Demo.json")).unwrap();
+    fs::write(
+        &pending,
+        serde_json::to_vec(
+            &serde_json::json!({"candidate":"candidate-Test02","previous":null,"next":old}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    fs::create_dir(state.join("candidate-Test02")).unwrap();
+    assert!(cli(root, &[], false).contains("Rolled back interrupted"));
+    assert!(!app.exists() && state.join("candidate-Test02/Demo.app").exists());
 }

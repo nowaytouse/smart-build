@@ -23,8 +23,14 @@ Install once per revision. Use the same command on clean CI runners.
 cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$(cat SmartBuild.lock)" smart-build
 ```
 
-The lock selects the install revision. The CLI does not download or switch its own
-version at runtime. Include the lock in `inputs` to detect changes.
+From 0.4.0, the CLI checks the lock against its compiled Git revision before
+planning, building or verifying. A nested workspace inherits the Git root lock
+unless it supplies its own. A mismatch, a malformed lock or a build from modified
+builder sources stops the command before it writes build state. Check
+`smart-build --version` to see the revision. Reinstall explicitly after a pin
+change. The CLI never downloads a replacement on its own. Include the lock in
+`inputs` to require it even on a fresh checkout. Use trusted repositories and
+binaries. A Git revision alone cannot authenticate an executable.
 
 Run in a trusted project, or pass its directory as a positional argument.
 By default Cargo runs a locked release build of binary targets. Commit a
@@ -33,6 +39,7 @@ Cargo.lock first. Cargo controls compilation and dependency freshness.
 | Command | Contract |
 | --- | --- |
 | `smart-build --target <triple>` | Build Cargo binaries for one target. Repeat the same option for checks. |
+| `smart-build --verify-binary <file> --target <triple>` | Inspect a native executable without running it, including each slice of a universal Mac binary. |
 | `smart-build --debug` | Build Cargo binaries with the dev profile. Each profile and target has a separate receipt. |
 | `smart-build --plan` | Report declared input differences and planned steps without compiling or deploying. |
 | `smart-build` | Build, then write a local receipt only after success. |
@@ -82,16 +89,34 @@ The default input roots, when present, are `Cargo.toml`, `Cargo.lock`, `src`,
 `crates`, `build.rs`, `.cargo` and `rust-toolchain.toml`. Set top-level
 `inputs` to replace this list for other layouts. Swift sources and resources
 are always added. Keep generated files and symlinks outside the input set.
-Swift host reuse considers the toolchain and SDK and allows Rust-only source
-changes. Checks do not model all environment variables, external libraries
-or files read by build scripts. Use trusted worktrees and caches.
+Each Swift executable has an independent fingerprint of the ordered sources,
+compiler arguments, architecture, SDK, toolchain and declared environment inputs.
+Changing a resource or signing identity refreshes the package without recompiling
+unchanged Swift code. Changing one helper need not rebuild the host. The first
+build with the new fingerprints compiles all Swift components once. A reused
+image still passes signing, verification and any configured self-test.
+Checks do not model all environment variables, external libraries or files read
+by build scripts. Use trusted worktrees and caches.
+
+Native output checks inspect Mach-O on macOS, PE on Windows and ELF on
+Linux or FreeBSD. For cross compilation set `--target` explicitly and use it
+again when verifying. For a universal binary run `--verify-binary` once per
+required triple. The check validates the file format, CPU and executable kind.
+It cannot confirm operating system compatibility, runtime dependencies or that
+the executable will start. Unsupported targets produce an explicit error.
 
 Builds take a project lock. On macOS the CLI checks visible process paths
 before swapping an existing app, and defers if it sees an active host or helper.
 Close it and run again. This check cannot prevent a concurrent launch.
-A failed post-swap check triggers rollback. On publication error inspect the
-reported staging directory. After a crash keep both copies and receipts until
-you have checked the installed version.
+A failed post-swap check triggers rollback. Before exchanging apps, the CLI
+records both file inventories in `.smart-build/pending-<name>.json`. After an
+interruption, run a normal build with the same project and recipe. It checks the
+live app, candidate and receipt under the project lock. A committed install is
+verified again. An uncommitted swap with matching evidence is reversed before
+building. A first install can be withdrawn to staging. Read-only commands and
+`--stage` leave pending work untouched. If evidence conflicts, retain both
+copies and the journal for inspection. Recovered staging directories and
+explicitly adopted originals are kept at the paths printed by the CLI.
 
 ## Build inputs
 

@@ -1,6 +1,6 @@
 [package]
 name = "smart-build"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "Incremental Cargo and SwiftPM builds with verified local macOS app deployment"
@@ -8,6 +8,7 @@ repository = "https://github.com/nowaytouse/smart-build"
 publish = false
 
 [dependencies]
+object = { version = "0.40", default-features = false, features = ["std", "read_core", "macho", "pe", "elf", "unaligned"] }
 anyhow = "1"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }

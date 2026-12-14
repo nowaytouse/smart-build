@@ -186,6 +186,17 @@ pub fn build(
             );
         }
     }
+    let target = if cfg.app.is_some() {
+        image::HOST.to_owned()
+    } else {
+        image::cargo_target(opts.target.as_deref())?
+    };
+    for binary in products.bins.values() {
+        image::verify(binary, &target, false)?;
+    }
+    if let Some(lib) = &products.library {
+        image::verify(lib, &target, true)?;
+    }
     known.extend(outputs.clone());
     persist(&cache, &known)?;
     Ok(products)

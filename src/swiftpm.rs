@@ -50,6 +50,7 @@ impl Package {
         );
         let product = dir.join(format!("{}{}", self.product, std::env::consts::EXE_SUFFIX));
         check_executable(&product)?;
+        image::verify(&product, image::HOST, false)?;
         let mut result = snapshot([product.clone()])?;
         for p in &self.resources {
             let path = dir.join(p);

@@ -15,6 +15,7 @@ mod app;
 mod cargo;
 #[cfg(target_os = "macos")]
 mod guard;
+mod image;
 #[cfg(target_os = "macos")]
 mod native;
 #[cfg(any(target_os = "macos", test))]
@@ -24,7 +25,7 @@ mod swiftpm;
 mod uuid;
 
 #[derive(Parser)]
-#[command(version,about, group=clap::ArgGroup::new("mode").args(["plan","check","verify","force","adopt","stage"]))]
+#[command(version=concat!(env!("CARGO_PKG_VERSION"), " (", env!("SMART_BUILD_REVISION"), ")"),about, group=clap::ArgGroup::new("mode").args(["plan","check","verify","verify_binary","force","adopt","stage"]))]
 struct Options {
     /// Project root (defaults to the current directory)
     #[arg(default_value = ".")]
@@ -47,6 +48,9 @@ struct Options {
     /// Verify recorded outputs, or inspect a signed external bundle directly
     #[arg(long)]
     verify: bool,
+    /// Inspect a native binary for --target without executing it or changing the project
+    #[arg(long, requires = "target", conflicts_with_all = ["config", "debug"])]
+    verify_binary: Option<PathBuf>,
     /// Reassemble the app even with unchanged inputs. Cargo retains its cache
     #[arg(long)]
     force: bool,
@@ -199,6 +203,36 @@ fn snapshot(paths: impl IntoIterator<Item = PathBuf>) -> Result<Hashes> {
     Ok(result)
 }
 
+fn project_pin() -> Result<Option<String>> {
+    let cwd = std::env::current_dir()?;
+    // Nested workspaces such as a release worker inherit the repository pin.
+    let git_root = cwd.ancestors().find(|dir| dir.join(".git").exists());
+    for dir in std::iter::once(cwd.as_path()).chain(git_root.filter(|dir| *dir != cwd)) {
+        let path = dir.join("SmartBuild.lock");
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+            Ok(m) => ensure!(m.is_file() && m.len() <= 42, "invalid SmartBuild.lock"),
+        }
+        let raw = fs::read_to_string(&path)?;
+        let pin = raw
+            .strip_suffix("\r\n")
+            .or_else(|| raw.strip_suffix('\n'))
+            .unwrap_or(&raw);
+        ensure!(
+            pin.len() == 40 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
+            "SmartBuild.lock must contain one full Git revision"
+        );
+        let built = env!("SMART_BUILD_REVISION");
+        ensure!(
+            pin.eq_ignore_ascii_case(built),
+            "SmartBuild.lock revision mismatch: expected {pin}, running {built}. Install with cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev {pin} smart-build"
+        );
+        return Ok(Some(pin.to_ascii_lowercase()));
+    }
+    Ok(None)
+}
+
 fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
     let mut paths = cfg.inputs.clone();
     if cfg.swift_package.is_some() {
@@ -244,6 +278,9 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
     paths.sort();
     paths.dedup();
     let mut hashes = snapshot(paths)?;
+    if let Some(pin) = project_pin()? {
+        hashes.insert("<builder>".into(), pin);
+    }
     for key in &cfg.env_inputs {
         ensure!(
             !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
@@ -256,12 +293,17 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
         hashes.insert(format!("<env:{key}>").into(), value);
     }
     #[cfg(target_os = "macos")]
-    if cfg.swift_package.is_some() || cfg.app.as_ref().is_some_and(|a| !a.swift.is_empty()) {
+    if cfg.swift_package.is_some()
+        || cfg
+            .app
+            .as_ref()
+            .is_some_and(|a| !a.swift.is_empty() || !a.macos.helpers.is_empty())
+    {
         hashes.insert("<swift-toolchain>".into(), app::swift_toolchain()?);
     }
     #[cfg(target_os = "macos")]
     if let Some(a) = &cfg.app {
-        a.macos.stamp_inputs(&mut hashes)?;
+        a.macos.stamp_inputs(a, &mut hashes)?;
     }
     if config.try_exists()? {
         hashes.insert("<recipe>".into(), hash_file(config)?);
@@ -288,12 +330,19 @@ fn differences(label: &str, old: &Hashes, new: &Hashes) -> bool {
     count != 0
 }
 
-fn verify_outputs(old: &Receipt) -> Result<()> {
+fn verify_outputs(old: &Receipt, cfg: &Recipe, opts: &Options) -> Result<()> {
     ensure!(!old.outputs.is_empty(), "empty output receipt");
     for path in &old.executables {
         check_executable(path)?;
     }
-    compare_files(&old.outputs)
+    compare_files(&old.outputs)?;
+    if cfg.app.is_none() && cfg.external.is_none() && cfg.swift_package.is_none() {
+        let target = image::cargo_target(opts.target.as_deref())?;
+        for path in old.outputs.keys() {
+            image::verify(path, &target, false)?;
+        }
+    }
+    Ok(())
 }
 fn compare_files(outputs: &Hashes) -> Result<()> {
     for (p, expected) in outputs {
@@ -310,10 +359,19 @@ const STATE: &str = ".smart-build";
 fn main() -> Result<()> {
     let opts = Options::parse();
     let config = match &opts.config {
-        Some(p) => p.canonicalize()?,
+        Some(p) => p
+            .canonicalize()
+            .with_context(|| format!("open --config {} relative to the caller", p.display()))?,
         None => opts.project.canonicalize()?.join("SmartBuild.toml"),
     };
     std::env::set_current_dir(&opts.project)?;
+    let pin = project_pin()?;
+    if let Some(path) = &opts.verify_binary {
+        let target = opts.target.as_deref().context("missing --target")?;
+        image::verify(path, target, false)?;
+        println!("Native image verified for {target}: {}", path.display());
+        return Ok(());
+    }
     let (cfg, recipe_hash): (Recipe, _) = if config.try_exists()? {
         let bytes = fs::read_to_string(&config)?;
         (
@@ -442,6 +500,13 @@ fn main() -> Result<()> {
             "invalid state directory"
         );
     }
+    if cfg
+        .inputs
+        .iter()
+        .any(|path| path == Path::new("SmartBuild.lock"))
+    {
+        ensure!(pin.is_some(), "missing required SmartBuild.lock");
+    }
     let read_only = opts.plan || opts.check || opts.verify;
     let _lock = if read_only {
         None
@@ -481,6 +546,19 @@ fn main() -> Result<()> {
         opts.plan || (cfg.app.is_none() && cfg.external.is_none()),
         "app operations require macOS"
     );
+    if previous
+        .as_ref()
+        .is_some_and(|r| r.inputs.contains_key(Path::new("<builder>")))
+    {
+        ensure!(
+            pin.is_some(),
+            "SmartBuild.lock removed since the last pinned build"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(a) = &cfg.app {
+        app::recovery::reconcile(a, previous.as_ref(), read_only || opts.stage)?;
+    }
     if opts.verify {
         if cfg.external.is_none() {
             let old = previous.as_ref().context("no build receipt")?;
@@ -498,7 +576,7 @@ fn main() -> Result<()> {
             "external app verification requires macOS"
         );
         if cfg.app.is_none() {
-            verify_outputs(previous.as_ref().context("no build receipt")?)?;
+            verify_outputs(previous.as_ref().context("no build receipt")?, &cfg, &opts)?;
         }
         #[cfg(target_os = "macos")]
         if let Some(a) = &cfg.app {
@@ -508,6 +586,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let before = inputs(&cfg, &config)?;
+    ensure!(
+        before.get(Path::new("<builder>")) == pin.as_ref(),
+        "SmartBuild.lock changed during planning"
+    );
     ensure!(
         before.get(Path::new("<recipe>")) == recipe_hash.as_ref(),
         "recipe changed during planning"
@@ -580,7 +662,7 @@ fn main() -> Result<()> {
             );
         }
         if let Some(old) = &previous
-            && let Err(e) = verify_outputs(old)
+            && let Err(e) = verify_outputs(old, &cfg, &opts)
         {
             println!("Output needs attention: {e:#}");
         }
@@ -591,7 +673,7 @@ fn main() -> Result<()> {
     }
     if opts.check {
         let old = previous.as_ref().context("no build receipt")?;
-        verify_outputs(old)?;
+        verify_outputs(old, &cfg, &opts)?;
         #[cfg(target_os = "macos")]
         if let Some(e) = &cfg.external {
             app::audit(e)?;

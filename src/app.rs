@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod recovery;
 use crate::{publish::publish_app_bundle, uuid::macho_image_ids};
 use std::os::unix::fs::PermissionsExt;
 
@@ -188,7 +189,7 @@ fn assemble(
     a: &Bundle,
     products: &cargo::Products,
     staged: &Path,
-    reuse: Option<&Path>,
+    reuse: impl Fn(&str, &Path) -> Result<bool>,
 ) -> Result<()> {
     let contents = staged.join("Contents");
     let macos = contents.join("MacOS");
@@ -212,11 +213,7 @@ fn assemble(
         fs::copy(source, &host)?;
         Some((name, source))
     } else {
-        if let Some(dest) = reuse {
-            verify(dest)?;
-            fs::copy(dest.join("Contents/MacOS").join(a.executable()), &host)?;
-            println!("cached: Swift host");
-        } else {
+        if !reuse("<swift-host>", &host)? {
             mac.compile(&host, &a.swift, None)?;
         }
         None
@@ -252,9 +249,10 @@ fn assemble(
         fs::copy(p, target)?;
     }
     mac.resources(&resources)?;
-    mac.install_plist(a, &contents)?;
+    mac.install_plist(a, &contents, reuse)?;
     mac.sign(staged, true)?;
     check_executable(&host)?;
+    image::verify(&host, image::HOST, false)?;
     if let Some((_, source)) = rust_host {
         check_image(source, &host)?;
     }
@@ -318,15 +316,32 @@ pub fn deploy(
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(STATE)?;
     let staged = staging.path().join(&dest);
-    let reusable = existing
-        && old.is_some_and(|r| {
-            inputs.keys().chain(r.inputs.keys()).all(|p| {
-                p.extension().is_some_and(|ext| ext == "rs")
-                    || p == Path::new("<revision>")
-                    || inputs.get(p) == r.inputs.get(p)
-            })
-        });
-    assemble(a, products, &staged, reusable.then_some(dest.as_path()))?;
+    if existing {
+        verify(&dest)?;
+    }
+    let reuse = |key: &str, target: &Path| -> Result<bool> {
+        let Some(old) = old.filter(|_| existing) else {
+            return Ok(false);
+        };
+        let Some(hash) = inputs.get(Path::new(key)) else {
+            return Ok(false);
+        };
+        let source = dest.join(target.strip_prefix(&staged)?);
+        if old.inputs.get(Path::new(key)) != Some(hash) || !old.executables.contains(&source) {
+            return Ok(false);
+        }
+        fs::copy(&source, target)?;
+        ensure!(
+            old.outputs.get(&source) == Some(&hash_file(target)?),
+            "Swift executable changed during reuse"
+        );
+        println!(
+            "cached: Swift {}",
+            if key == "<swift-host>" { "host" } else { key }
+        );
+        Ok(true)
+    };
+    assemble(a, products, &staged, reuse)?;
     let expected = relocated(&staged, &dest)?;
     current()?;
     if opts.stage {
@@ -338,12 +353,13 @@ pub fn deploy(
     }
     let _locks = a.coordination.acquire()?;
     if let Some(prior) = &previous {
+        guard::idle(&dest, a)?;
         ensure!(
             snapshot([dest.clone()])? == *prior,
             "destination changed during build"
         );
-        guard::idle(&dest, a)?;
     }
+    recovery::prepare(a, staging.path(), &previous, &expected)?;
     if let Err(err) = publish_app_bundle(&staged, &dest, previous.is_some(), |path| {
         if let Some(prior) = &previous {
             ensure!(
@@ -360,6 +376,12 @@ pub fn deploy(
         save(expected)
     }) {
         return Err(err.context(format!("staging retained at {}", staging.keep().display())));
+    }
+    if let Err(err) = recovery::finish(a, staging.path()) {
+        return Err(err.context(format!(
+            "publication needs recovery at {}",
+            staging.keep().display()
+        )));
     }
     if opts.adopt {
         println!(

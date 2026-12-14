@@ -45,6 +45,12 @@ pub struct Helper {
     pub warnings_as_errors: bool,
 }
 
+impl Helper {
+    fn key(&self) -> String {
+        format!("<swift-helper:{}>", self.name)
+    }
+}
+
 pub fn plist(path: &Path) -> Result<Value> {
     let output = Command::new("/usr/bin/plutil")
         .args(["-convert", "json", "-o", "-", "--"])
@@ -214,7 +220,31 @@ impl Mac {
         Ok(identity)
     }
 
-    pub fn stamp_inputs(&self, hashes: &mut Hashes) -> Result<()> {
+    pub fn stamp_inputs(&self, app: &Bundle, hashes: &mut Hashes) -> Result<()> {
+        let mut stamp = |key: &str, sources: &[PathBuf], helper: Option<&Helper>| -> Result<()> {
+            let cmd = self.swift_command(sources, helper)?;
+            let args: Vec<_> = cmd.get_args().collect();
+            let files: Vec<_> = sources
+                .iter()
+                .map(|p| hashes.get(p).context("missing Swift input"))
+                .collect::<Result<_>>()?;
+            let env: Vec<_> = hashes
+                .iter()
+                .filter(|(p, _)| p.to_string_lossy().starts_with("<env:"))
+                .collect();
+            let toolchain = hashes
+                .get(Path::new("<swift-toolchain>"))
+                .context("missing Swift toolchain")?;
+            let bytes = serde_json::to_vec(&(std::env::consts::ARCH, toolchain, args, files, env))?;
+            hashes.insert(key.into(), blake3::hash(&bytes).to_hex().to_string());
+            Ok(())
+        };
+        if !app.swift.is_empty() {
+            stamp("<swift-host>", &app.swift, None)?;
+        }
+        for helper in &self.helpers {
+            stamp(&helper.key(), &helper.swift, Some(helper))?;
+        }
         if self.revision_key.is_some() {
             hashes.insert("<revision>".into(), revision(self.full_revision)?);
         }
@@ -254,8 +284,7 @@ impl Mac {
             .with_context(|| format!("sign {} (no implicit fallback to ad hoc)", path.display()))
     }
 
-    pub fn compile(&self, host: &Path, sources: &[PathBuf], helper: Option<&Helper>) -> Result<()> {
-        println!("Compiling Swift: {}", host.display());
+    fn swift_command(&self, sources: &[PathBuf], helper: Option<&Helper>) -> Result<Command> {
         let mut cmd = Command::new("/usr/bin/xcrun");
         cmd.args(["swiftc", "-O"]);
         if let Some(version) = &self.swift_version {
@@ -283,10 +312,13 @@ impl Mac {
         for framework in frameworks {
             cmd.arg("-framework").arg(framework);
         }
-        run(cmd
-            .args(sources.iter().map(|p| Path::new(".").join(p)))
-            .arg("-o")
-            .arg(host))
+        cmd.args(sources.iter().map(|p| Path::new(".").join(p)));
+        Ok(cmd)
+    }
+
+    pub fn compile(&self, host: &Path, sources: &[PathBuf], helper: Option<&Helper>) -> Result<()> {
+        println!("Compiling Swift: {}", host.display());
+        run(self.swift_command(sources, helper)?.arg("-o").arg(host))
     }
 
     fn stamp(&self, path: &Path) -> Result<()> {
@@ -305,7 +337,12 @@ impl Mac {
         Ok(())
     }
 
-    pub fn install_plist(&self, a: &Bundle, contents: &Path) -> Result<()> {
+    pub fn install_plist(
+        &self,
+        a: &Bundle,
+        contents: &Path,
+        reuse: impl Fn(&str, &Path) -> Result<bool>,
+    ) -> Result<()> {
         let dest = contents.join("Info.plist");
         if let Some(template) = &self.plist {
             fs::copy(template, &dest)?;
@@ -414,7 +451,11 @@ impl Mac {
                     replace(&helper_info, k, v)?;
                 }
             }
-            self.compile(&inner.join("MacOS").join(exe), &h.swift, Some(h))?;
+            let executable = inner.join("MacOS").join(exe);
+            if !reuse(&h.key(), &executable)? {
+                self.compile(&executable, &h.swift, Some(h))?;
+            }
+            image::verify(&executable, image::HOST, false)?;
             self.sign(&bundle, false)?;
             app::verify(&bundle)?;
         }
