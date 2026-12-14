@@ -1,0 +1,20 @@
+# Use only with a trusted Pemia checkout. Its builder owns the production lock.
+inputs = ["Cargo.toml","Cargo.lock","rust-toolchain.toml","crates","vendor","assets","docs/LICENSES.json","docs/THIRD_PARTY_NOTICES.txt","LICENSE"]
+
+[external]
+command = ["cargo","run","--locked","--release","-p","dev","--bin","smart_build","--","--gui"]
+bundle = "Pemia.app"
+
+[external.images]
+"Contents/MacOS/Pemia" = "target/release/bundle/macos/Pemia.app/Contents/MacOS/Pemia"
+"Contents/Frameworks/libfoundation.dylib" = "target/release/libfoundation.dylib"
+"Contents/Resources/libfoundation.dylib" = "target/release/libfoundation.dylib"
+"Contents/Resources/img" = "target/release/img"
+"Contents/Resources/vid" = "target/release/vid"
+"Contents/Resources/verify" = "target/release/verify"
+"Contents/Resources/cache_cleaner" = "target/release/cache_cleaner"
+"Contents/Resources/database_manager" = "target/release/database_manager"
+"Contents/Resources/collect_optimized" = "target/release/collect_optimized"
+"Contents/Resources/merge_xmp" = "target/release/merge_xmp"
+"Contents/Resources/icloud_import" = "target/release/icloud_import"
+"Contents/Resources/drag_and_drop_processor" = "target/release/drag_and_drop_processor"
