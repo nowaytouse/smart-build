@@ -157,6 +157,15 @@ fn active_processes(root: &Path) -> Result<Vec<(i32, PathBuf)>> {
     Ok(found)
 }
 
+/// Observing a path does not identify the code already loaded by a process.
+pub fn visibility(path: &Path) -> Result<&'static str> {
+    Ok(if active_processes(&path.canonicalize()?)?.is_empty() {
+        "none_observed"
+    } else {
+        "process_observed"
+    })
+}
+
 pub fn idle(path: &Path, app: &Bundle) -> Result<()> {
     let root = path.canonicalize()?;
     let host = root.join("Contents/MacOS").join(app.executable());

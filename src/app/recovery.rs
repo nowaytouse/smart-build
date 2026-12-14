@@ -87,7 +87,7 @@ pub(crate) fn reconcile(a: &Bundle, receipt: Option<&Receipt>, inspect_only: boo
     let live = contents(&dest, &dest)?;
     let recorded = receipt.map(|r| recorded_files(&dest, r));
     if live.as_ref() == Some(&job.next) && recorded == live {
-        verify_managed(a, receipt.context("missing publication receipt")?)?;
+        verify_at(a, receipt.context("missing publication receipt")?, &dest)?;
         println!("Recovered committed publication: {}", dest.display());
     } else if live == job.previous {
         println!("Previous installation is intact: {}", dest.display());

@@ -16,6 +16,8 @@ mod cargo;
 #[cfg(target_os = "macos")]
 mod guard;
 mod image;
+mod report;
+use report::{Attempt, Blocked};
 #[cfg(target_os = "macos")]
 mod native;
 #[cfg(any(target_os = "macos", test))]
@@ -25,7 +27,8 @@ mod swiftpm;
 mod uuid;
 
 #[derive(Parser)]
-#[command(version=concat!(env!("CARGO_PKG_VERSION"), " (", env!("SMART_BUILD_REVISION"), ")"),about, group=clap::ArgGroup::new("mode").args(["plan","check","verify","verify_binary","force","adopt","stage"]))]
+#[command(version=concat!(env!("CARGO_PKG_VERSION"), " (", env!("SMART_BUILD_REVISION"), ")"),about, group=clap::ArgGroup::new("mode").args(["plan","check","status","verify","verify_binary","force","adopt","stage"]), group=clap::ArgGroup::new("inspection").args(["plan","check","status"]),
+group=clap::ArgGroup::new("destination_check").args(["status","check","verify"]))]
 struct Options {
     /// Project root (defaults to the current directory)
     #[arg(default_value = ".")]
@@ -42,6 +45,15 @@ struct Options {
     /// Show build steps and changed inputs without executing them
     #[arg(long)]
     plan: bool,
+    /// Inspect the installed product, input drift and latest build attempt
+    #[arg(long)]
+    status: bool,
+    /// Emit a single JSON report for --status, --plan or --check
+    #[arg(long, requires = "inspection")]
+    json: bool,
+    /// Check this exact copy of a managed .app, relative to the caller (read-only)
+    #[arg(long, requires = "destination_check", value_name = "APP")]
+    installed: Option<PathBuf>,
     /// Compare inputs and artifacts with the last successful build
     #[arg(long)]
     check: bool,
@@ -80,6 +92,14 @@ struct Recipe {
     external: Option<External>,
 }
 
+impl Recipe {
+    fn cargo_bins(&self) -> bool {
+        self.external.is_none()
+            && self.swift_package.is_none()
+            && (self.app.as_ref().is_none_or(|a| a.swift.is_empty()) || !self.bins.is_empty())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Bundle {
@@ -108,6 +128,9 @@ struct Bundle {
 }
 
 impl Bundle {
+    fn destination(&self) -> PathBuf {
+        PathBuf::from(format!("{}.app", self.name))
+    }
     fn executable(&self) -> &str {
         self.executable.as_deref().unwrap_or(&self.name)
     }
@@ -242,6 +265,13 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
         }
     }
     if paths.is_empty() {
+        if cfg.cargo_bins() || cfg.cdylib.is_some() {
+            ensure!(
+                Path::new("Cargo.toml").is_file(),
+                "no Cargo.toml in the selected project; select a Cargo root or declare a SwiftPM product in SmartBuild.toml"
+            );
+            cargo::workspace_inputs(&mut paths)?;
+        }
         for p in [
             "Cargo.toml",
             "Cargo.lock",
@@ -276,7 +306,7 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
         }
     }
     paths.sort();
-    paths.dedup();
+    paths.dedup_by(|child, parent| child.starts_with(&*parent));
     let mut hashes = snapshot(paths)?;
     if let Some(pin) = project_pin()? {
         hashes.insert("<builder>".into(), pin);
@@ -311,31 +341,17 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
     Ok(hashes)
 }
 
-fn differences(label: &str, old: &Hashes, new: &Hashes) -> bool {
-    let mut count = 0;
-    for key in old
-        .keys()
-        .chain(new.keys().filter(|k| !old.contains_key(*k)))
-    {
-        if old.get(key) != new.get(key) {
-            if count < 8 {
-                println!("{label} changed: {}", key.display());
-            }
-            count += 1;
-        }
-    }
-    if count > 8 {
-        println!("... {} more {label} changes", count - 8);
-    }
-    count != 0
-}
-
 fn verify_outputs(old: &Receipt, cfg: &Recipe, opts: &Options) -> Result<()> {
     ensure!(!old.outputs.is_empty(), "empty output receipt");
+    // A managed bundle has its own complete inventory and may be checked at a different location.
+    let bundle = cfg.app.as_ref().map(Bundle::destination);
+    let outside = |p: &Path| bundle.as_ref().is_none_or(|root| !p.starts_with(root));
     for path in &old.executables {
-        check_executable(path)?;
+        if outside(path) {
+            check_executable(path)?;
+        }
     }
-    compare_files(&old.outputs)?;
+    compare_files(old.outputs.iter().filter(|(path, _)| outside(path)))?;
     if cfg.app.is_none() && cfg.external.is_none() && cfg.swift_package.is_none() {
         let target = image::cargo_target(opts.target.as_deref())?;
         for path in old.outputs.keys() {
@@ -344,7 +360,7 @@ fn verify_outputs(old: &Receipt, cfg: &Recipe, opts: &Options) -> Result<()> {
     }
     Ok(())
 }
-fn compare_files(outputs: &Hashes) -> Result<()> {
+fn compare_files<'a>(outputs: impl IntoIterator<Item = (&'a PathBuf, &'a String)>) -> Result<()> {
     for (p, expected) in outputs {
         ensure!(
             hash_file(p).with_context(|| format!("verify {}", p.display()))? == *expected,
@@ -356,8 +372,65 @@ fn compare_files(outputs: &Hashes) -> Result<()> {
 }
 
 const STATE: &str = ".smart-build";
-fn main() -> Result<()> {
-    let opts = Options::parse();
+fn project_lock(state: &Path, read_only: bool) -> Result<Option<fs::File>> {
+    if !read_only {
+        fs::create_dir_all(state)?;
+    }
+    let path = state.join("build.lock");
+    match path.symlink_metadata() {
+        Ok(meta) => ensure!(meta.is_file(), "invalid project lock"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if read_only {
+                return Ok(None);
+            }
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let file = fs::File::options()
+        .read(true)
+        .write(!read_only)
+        .create(!read_only)
+        .truncate(false)
+        .open(&path)?;
+    if read_only {
+        file.try_lock_shared().context("another build is active")?;
+    } else {
+        file.try_lock().context("another build is active")?;
+    }
+    Ok(Some(file))
+}
+
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let mut opts = Options::parse();
+    let run = (|| -> Result<bool> {
+        if let Some(path) = &mut opts.installed {
+            *path = std::path::absolute(&*path)?;
+        }
+        execute(&opts)
+    })();
+    match run {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(err) => {
+            if opts.json {
+                let status = match err.downcast_ref::<fs::TryLockError>() {
+                    Some(fs::TryLockError::WouldBlock) => "build_active",
+                    _ => "blocked",
+                };
+                let reason = err.downcast_ref::<Blocked>().map(|e| e.0);
+                println!(
+                    "{}",
+                    serde_json::json!({"schema":1, "status":status, "reason":reason})
+                );
+            }
+            eprintln!("Error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn execute(opts: &Options) -> Result<bool> {
     let config = match &opts.config {
         Some(p) => p
             .canonicalize()
@@ -365,22 +438,203 @@ fn main() -> Result<()> {
         None => opts.project.canonicalize()?.join("SmartBuild.toml"),
     };
     std::env::set_current_dir(&opts.project)?;
-    let pin = project_pin()?;
+    let pin = project_pin().context(Blocked("builder_pin"))?;
     if let Some(path) = &opts.verify_binary {
         let target = opts.target.as_deref().context("missing --target")?;
         image::verify(path, target, false)?;
         println!("Native image verified for {target}: {}", path.display());
-        return Ok(());
+        return Ok(true);
     }
     let (cfg, recipe_hash): (Recipe, _) = if config.try_exists()? {
         let bytes = fs::read_to_string(&config)?;
         (
-            toml::from_str(&bytes)?,
+            toml::from_str(&bytes).context(Blocked("recipe"))?,
             Some(blake3::hash(bytes.as_bytes()).to_hex().to_string()),
         )
     } else {
         (Recipe::default(), None)
     };
+    validate_recipe(&cfg, opts).context(Blocked("recipe"))?;
+    let state = Path::new(STATE);
+    if state.try_exists()? {
+        ensure!(
+            state.symlink_metadata()?.is_dir(),
+            "invalid state directory"
+        );
+    }
+    if cfg
+        .inputs
+        .iter()
+        .any(|path| path == Path::new("SmartBuild.lock"))
+    {
+        pin.as_ref()
+            .context("missing required SmartBuild.lock")
+            .context(Blocked("builder_pin"))?;
+    }
+    let read_only = opts.plan || opts.check || opts.verify || opts.status;
+    let _lock = project_lock(state, read_only)?;
+    let receipt = state.join(if let Some(app) = &cfg.app {
+        format!("app-{}.json", app.name)
+    } else if cfg.external.is_some() {
+        "external.json".into()
+    } else if opts.debug {
+        format!("dev-{}.json", opts.target.as_deref().unwrap_or("default"))
+    } else if let Some(target) = &opts.target {
+        format!("receipt-{target}.json")
+    } else if cfg.swift_package.is_some() {
+        "swift-package.json".into()
+    } else {
+        "receipt.json".into()
+    });
+    let previous: Option<Receipt> = if receipt.try_exists()? {
+        Some(serde_json::from_slice(&fs::read(&receipt)?).context(Blocked("receipt"))?)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "macos"))]
+    ensure!(
+        opts.plan || (cfg.app.is_none() && cfg.external.is_none()),
+        "app operations require macOS"
+    );
+    if previous
+        .as_ref()
+        .is_some_and(|r| r.inputs.contains_key(Path::new("<builder>")))
+    {
+        pin.as_ref()
+            .context("SmartBuild.lock removed since the last pinned build")
+            .context(Blocked("builder_pin"))?;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(a) = &cfg.app {
+        app::recovery::reconcile(a, previous.as_ref(), read_only || opts.stage)
+            .context(Blocked("publication_recovery"))?;
+    }
+    if opts.verify {
+        if cfg.external.is_none() {
+            let old = previous.as_ref().context("no build receipt")?;
+            ensure!(
+                old.inputs.get(Path::new("<recipe>")) == recipe_hash.as_ref(),
+                "recipe differs from build receipt"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(e) = &cfg.external {
+            app::audit(e)?;
+            println!("External signature and {} images verified", e.images.len());
+            return Ok(true);
+        }
+        ensure!(
+            cfg.external.is_none(),
+            "external app verification requires macOS"
+        );
+        if cfg.app.is_none() {
+            verify_outputs(previous.as_ref().context("no build receipt")?, &cfg, opts)?;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(a) = &cfg.app {
+            app::verify_at(
+                a,
+                previous.as_ref().context("no build receipt")?,
+                opts.installed.as_deref().unwrap_or(&a.destination()),
+            )?;
+        }
+        println!("Recorded artifacts verified. Source freshness not checked.");
+        return Ok(true);
+    }
+    let before = inputs(&cfg, &config).context(Blocked("inputs"))?;
+    ensure!(
+        before.get(Path::new("<builder>")) == pin.as_ref(),
+        "SmartBuild.lock changed during planning"
+    );
+    ensure!(
+        before.get(Path::new("<recipe>")) == recipe_hash.as_ref(),
+        "recipe changed during planning"
+    );
+    if read_only {
+        return report::inspect(&cfg, opts, &receipt, previous.as_ref(), &before);
+    }
+    let changes = report::changes(previous.as_ref(), &before, true);
+    Attempt::run(&receipt, changes, |attempt| {
+        let mut outputs = Hashes::new();
+        if let Some(package) = &cfg.swift_package {
+            attempt.phase("swiftpm");
+            outputs = package.build(cfg.jobs)?;
+        } else if let Some(e) = &cfg.external {
+            ensure!(
+                opts.config.is_some(),
+                "explicit --config required to run a trusted external builder"
+            );
+            attempt.phase("external");
+            #[cfg(not(target_os = "macos"))]
+            anyhow::bail!("{} requires macOS", e.bundle.display());
+            #[cfg(target_os = "macos")]
+            {
+                let mut cmd = Command::new(&e.command[0]);
+                cmd.args(&e.command[1..]);
+
+                ensure!(cmd.status()?.success(), "project builder failed");
+                app::audit(e)?;
+                outputs.extend(snapshot([e.bundle.clone()])?);
+            }
+        } else {
+            attempt.phase("cargo");
+            let artifacts = cargo::build(
+                &cfg,
+                opts,
+                previous.as_ref(),
+                &before,
+                &mut outputs,
+                attempt,
+            )?;
+            attempt.phase("verification");
+            if !artifacts.bins.is_empty() {
+                println!("Cargo executables: {}", artifacts.bins.len());
+            }
+            if let Some(a) = &cfg.app {
+                #[cfg(not(target_os = "macos"))]
+                anyhow::bail!("{} requires macOS", a.name);
+                #[cfg(target_os = "macos")]
+                {
+                    let current = || {
+                        ensure!(
+                            inputs(&cfg, &config)? == before,
+                            "inputs changed during build"
+                        );
+                        compare_files(&outputs)
+                    };
+                    return app::deploy(
+                        app::Deployment {
+                            a,
+                            products: &artifacts,
+                            old: previous.as_ref(),
+                            inputs: &before,
+                            opts,
+                        },
+                        attempt,
+                        current,
+                        |bundle_files| {
+                            let mut all = outputs.clone();
+                            all.extend(bundle_files);
+                            save(&receipt, &before, &all)
+                        },
+                    );
+                }
+            }
+        }
+        ensure!(
+            inputs(&cfg, &config)? == before,
+            "inputs changed during build; receipt not updated"
+        );
+        save(&receipt, &before, &outputs)
+    })?;
+    Ok(true)
+}
+
+fn validate_recipe(cfg: &Recipe, opts: &Options) -> Result<()> {
+    ensure!(
+        opts.installed.is_none() || cfg.app.is_some(),
+        "--installed requires a managed app recipe"
+    );
     if let Some(dir) = &cfg.target_dir {
         relative(dir)?;
         let mut prefix = PathBuf::new();
@@ -476,7 +730,7 @@ fn main() -> Result<()> {
         #[cfg(target_os = "macos")]
         {
             a.coordination.validate()?;
-            a.macos.validate(a, &cfg)?;
+            a.macos.validate(a, cfg)?;
         }
         for path in a.swift.iter().chain(&a.resources) {
             relative(path)?;
@@ -493,255 +747,7 @@ fn main() -> Result<()> {
         !(opts.force || opts.adopt || opts.stage) || cfg.app.is_some(),
         "--force, --adopt and --stage require a managed app"
     );
-    let state = Path::new(STATE);
-    if state.try_exists()? {
-        ensure!(
-            state.symlink_metadata()?.is_dir(),
-            "invalid state directory"
-        );
-    }
-    if cfg
-        .inputs
-        .iter()
-        .any(|path| path == Path::new("SmartBuild.lock"))
-    {
-        ensure!(pin.is_some(), "missing required SmartBuild.lock");
-    }
-    let read_only = opts.plan || opts.check || opts.verify;
-    let _lock = if read_only {
-        None
-    } else {
-        if !state.try_exists()? {
-            fs::create_dir(state)?;
-        }
-        let file = fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(state.join("build.lock"))?;
-        file.try_lock().context("another build is active")?;
-        Some(file)
-    };
-    let receipt = state.join(if let Some(app) = &cfg.app {
-        format!("app-{}.json", app.name)
-    } else if cfg.external.is_some() {
-        "external.json".into()
-    } else if opts.debug {
-        format!("dev-{}.json", opts.target.as_deref().unwrap_or("default"))
-    } else if let Some(target) = &opts.target {
-        format!("receipt-{target}.json")
-    } else if cfg.swift_package.is_some() {
-        "swift-package.json".into()
-    } else {
-        "receipt.json".into()
-    });
-    let previous: Option<Receipt> = if receipt.try_exists()? {
-        Some(serde_json::from_slice(&fs::read(&receipt)?)?)
-    } else {
-        None
-    };
-    #[cfg(not(target_os = "macos"))]
-    ensure!(
-        opts.plan || (cfg.app.is_none() && cfg.external.is_none()),
-        "app operations require macOS"
-    );
-    if previous
-        .as_ref()
-        .is_some_and(|r| r.inputs.contains_key(Path::new("<builder>")))
-    {
-        ensure!(
-            pin.is_some(),
-            "SmartBuild.lock removed since the last pinned build"
-        );
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(a) = &cfg.app {
-        app::recovery::reconcile(a, previous.as_ref(), read_only || opts.stage)?;
-    }
-    if opts.verify {
-        if cfg.external.is_none() {
-            let old = previous.as_ref().context("no build receipt")?;
-            ensure!(
-                old.inputs.get(Path::new("<recipe>")) == recipe_hash.as_ref(),
-                "recipe differs from build receipt"
-            );
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(e) = &cfg.external {
-            return app::audit(e);
-        }
-        ensure!(
-            cfg.external.is_none(),
-            "external app verification requires macOS"
-        );
-        if cfg.app.is_none() {
-            verify_outputs(previous.as_ref().context("no build receipt")?, &cfg, &opts)?;
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(a) = &cfg.app {
-            app::verify_managed(a, previous.as_ref().context("no build receipt")?)?;
-        }
-        println!("Recorded artifacts verified. Source freshness not checked.");
-        return Ok(());
-    }
-    let before = inputs(&cfg, &config)?;
-    ensure!(
-        before.get(Path::new("<builder>")) == pin.as_ref(),
-        "SmartBuild.lock changed during planning"
-    );
-    ensure!(
-        before.get(Path::new("<recipe>")) == recipe_hash.as_ref(),
-        "recipe changed during planning"
-    );
-    let changed = previous
-        .as_ref()
-        .is_none_or(|r| differences("input", &r.inputs, &before));
-    if opts.plan {
-        if previous.is_none() {
-            println!("No prior build receipt");
-        }
-        if let Some(package) = &cfg.swift_package {
-            println!(
-                "SwiftPM release: {} ({} resources)",
-                package.product,
-                package.resources.len()
-            );
-        } else if let Some(e) = &cfg.external {
-            println!(
-                "Project builder: {} then verify {} images",
-                e.command[0],
-                e.images.len()
-            );
-        } else if cfg.app.as_ref().is_none_or(|a| a.swift.is_empty()) || !cfg.bins.is_empty() {
-            let targets = if cfg.bins.is_empty() {
-                if cfg.packages.is_empty() {
-                    "all default package binaries".into()
-                } else {
-                    format!("all binaries in {}", cfg.packages.join(", "))
-                }
-            } else {
-                cfg.bins.join(", ")
-            };
-            let profile = if opts.debug { "dev" } else { "release" };
-            println!("Cargo {profile} --locked: {targets} (Cargo decides freshness)");
-            if !cfg.features.is_empty()
-                || cfg.no_default_features
-                || cfg.offline
-                || cfg.jobs.is_some()
-            {
-                println!(
-                    "features: {} | defaults: {} | offline: {} | jobs: {}",
-                    if cfg.features.is_empty() {
-                        "none requested".into()
-                    } else {
-                        cfg.features.join(",")
-                    },
-                    !cfg.no_default_features,
-                    cfg.offline,
-                    cfg.jobs.map_or_else(|| "Cargo".into(), |n| n.to_string())
-                );
-            }
-            if let Some(target) = &opts.target {
-                println!("Cargo target: {target}");
-            }
-        }
-        if let Some(lib) = &cfg.cdylib {
-            println!("Cargo cdylib: {lib}");
-        }
-        if let Some(a) = &cfg.app {
-            #[cfg(target_os = "macos")]
-            a.macos.describe()?;
-            if !a.self_test.is_empty() {
-                println!("Run app self-test before deployment");
-            }
-            println!(
-                "{} Swift sources, sign and verify {}.app",
-                a.swift.len(),
-                a.name
-            );
-        }
-        if let Some(old) = &previous
-            && let Err(e) = verify_outputs(old, &cfg, &opts)
-        {
-            println!("Output needs attention: {e:#}");
-        }
-        if !changed {
-            println!("Declared inputs unchanged");
-        }
-        return Ok(());
-    }
-    if opts.check {
-        let old = previous.as_ref().context("no build receipt")?;
-        verify_outputs(old, &cfg, &opts)?;
-        #[cfg(target_os = "macos")]
-        if let Some(e) = &cfg.external {
-            app::audit(e)?;
-        } else if let Some(a) = &cfg.app {
-            app::verify_managed(a, previous.as_ref().context("no build receipt")?)?;
-        }
-        ensure!(!changed, "declared inputs changed");
-        println!("Declared inputs and recorded outputs match.");
-        return Ok(());
-    }
-
-    let mut outputs = Hashes::new();
-    if let Some(package) = &cfg.swift_package {
-        outputs = package.build(cfg.jobs)?;
-    } else if let Some(e) = &cfg.external {
-        ensure!(
-            opts.config.is_some(),
-            "explicit --config required to run a trusted external builder"
-        );
-        #[cfg(not(target_os = "macos"))]
-        anyhow::bail!("{} requires macOS", e.bundle.display());
-        #[cfg(target_os = "macos")]
-        {
-            let mut cmd = Command::new(&e.command[0]);
-            cmd.args(&e.command[1..]);
-
-            ensure!(cmd.status()?.success(), "project builder failed");
-            app::audit(e)?;
-            outputs.extend(snapshot([e.bundle.clone()])?);
-        }
-    } else {
-        let artifacts = cargo::build(&cfg, &opts, previous.as_ref(), &mut outputs)?;
-        if !artifacts.bins.is_empty() {
-            println!("Cargo executables: {}", artifacts.bins.len());
-        }
-        if let Some(a) = &cfg.app {
-            #[cfg(not(target_os = "macos"))]
-            anyhow::bail!("{} requires macOS", a.name);
-            #[cfg(target_os = "macos")]
-            {
-                let current = || {
-                    ensure!(
-                        inputs(&cfg, &config)? == before,
-                        "inputs changed during build"
-                    );
-                    compare_files(&outputs)
-                };
-                return app::deploy(
-                    a,
-                    &artifacts,
-                    previous.as_ref(),
-                    &before,
-                    &opts,
-                    current,
-                    |bundle_files| {
-                        let mut all = outputs.clone();
-                        all.extend(bundle_files);
-                        save(&receipt, &before, &all)
-                    },
-                );
-            }
-        }
-    }
-    ensure!(
-        inputs(&cfg, &config)? == before,
-        "inputs changed during build; receipt not updated"
-    );
-    save(&receipt, &before, &outputs)
+    Ok(())
 }
 
 fn save(receipt: &Path, inputs: &Hashes, outputs: &Hashes) -> Result<()> {

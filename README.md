@@ -1,8 +1,9 @@
 # Smart Build
 
-A CLI for incremental Cargo and SwiftPM builds with verified local macOS app deployment.
-It uses Cargo's artifact messages, assembles optional Rust or Swift hosts, and
-checks the installed bundle before retiring the previous one. No background service.
+Smart Build checks whether the program you intend to use matches the build
+you verified. Cargo and SwiftPM handle compilation and their caches. Smart
+Build tracks inputs, resumes interrupted Swift assembly and checks deployed
+macOS apps against the last successful build. It runs locally without a daemon.
 
 ## Start
 
@@ -41,7 +42,9 @@ Cargo.lock first. Cargo controls compilation and dependency freshness.
 | `smart-build --target <triple>` | Build Cargo binaries for one target. Repeat the same option for checks. |
 | `smart-build --verify-binary <file> --target <triple>` | Inspect a native executable without running it, including each slice of a universal Mac binary. |
 | `smart-build --debug` | Build Cargo binaries with the dev profile. Each profile and target has a separate receipt. |
-| `smart-build --plan` | Report declared input differences and planned steps without compiling or deploying. |
+| `smart-build --plan` | Show input changes, output drift and the configured build steps without compiling or deploying. |
+| `smart-build --status` | Compare the current files with the successful receipt and show the latest attempt, phase times and reuse counts. |
+| `smart-build --check --installed <path>` | Check a specific copy of a managed app, such as the one in Applications. Also works with `--status` or `--verify`. |
 | `smart-build` | Build, then write a local receipt only after success. |
 | `smart-build --verify` | Check recorded binaries or the managed app on disk. No claim about source freshness or a running process. |
 | `smart-build --check` | Compare declared input hashes and recorded outputs, including the app when configured. Requires a receipt. |
@@ -55,12 +58,56 @@ Normal builds refuse to replace unmanaged or changed apps. Inspect the
 signer and origin yourself before explicitly adopting an app. Matching
 identifiers and valid signatures alone do not establish a trusted publisher.
 
-If Cargo reports a cache hit but the executable differs from the previous
-build, deployment stops. A separate Cargo invocation can cause this too.
+## Verify the copy you use
+
+```sh
+smart-build --plan --json
+smart-build --status
+smart-build --check --json --installed "/Applications/Demo.app"
+```
+
+The selected path is relative to the caller. Inspection compares the complete
+file inventory, executable permissions, signature, bundle identity and any
+configured revision with the successful project receipt. It never launches,
+quits or replaces an app. A process seen at that path may still have older
+code in memory. A staged candidate or a later failed attempt cannot certify
+an installation.
+
+For automation, `--plan`, `--status` and `--check` accept `--json`. Read the
+single schema 1 object on stdout. Human diagnostics on stderr can include
+local paths. Use `--check` as a gate. It exits successfully only for
+`verified`. The two informational commands also succeed for `no_receipt`,
+`inputs_changed`, `artifact_mismatch` or `delivery_mismatch`. A busy project
+returns `build_active` and a failed inspection returns `blocked`. Both exit
+unsuccessfully. Readers take a shared lock when the project has a build lock.
+
+Check `inputs_match`, `artifacts_verified` and `bundle_verified` independently.
+A null field means the evidence is unavailable or inapplicable. The latest
+build attempt is kept separately in one local `*.last.json` per receipt.
+Its counts cover selected Cargo products and individual Swift executables.
+Phase timings measure elapsed milliseconds inside the build attempt.
+An interruption can leave `unfinished`. Only the successful receipt can
+establish the delivered version.
+
+## When Cargo reports a cache hit
+
+Smart Build stops on a changed cached binary or a conflict between the
+previous dependency fingerprint and current inputs. The latter can happen
+when you restore a source file with the old modification time. Each fingerprint
+covers the declared inputs listed in that target's Cargo `.d` file. This check
+requires a baseline and dependency data. A separate Cargo invocation can also
+replace the executable.
 Set `CARGO_TARGET_DIR` (or the recipe’s explicit `target_dir`) to a fresh directory and rebuild there
 to avoid deleting any shared cache. When developing this CLI, run
 `smart-build` before `cargo install --locked --path .` so the local build
 receipt is written first.
+
+An existing compiler cache works through Cargo's usual environment, for
+example `RUSTC_WRAPPER=sccache smart-build`. Its hits concern compiler work.
+The reported `reused` count concerns selected products accepted from Cargo
+or verified Swift images. A shared dependency can hit sccache while Cargo
+still builds a new executable. Dependencies outside the declared input set
+require a separate check or a common workspace.
 
 ## SmartBuild.toml
 
@@ -86,8 +133,10 @@ does not provide Developer ID distribution or notarization.
 
 The CLI compares BLAKE3 hashes of the recipe, declared files and outputs.
 The default input roots, when present, are `Cargo.toml`, `Cargo.lock`, `src`,
-`crates`, `build.rs`, `.cargo` and `rust-toolchain.toml`. Set top-level
-`inputs` to replace this list for other layouts. Swift sources and resources
+`crates`, `build.rs`, `.cargo` and `rust-toolchain.toml`. For Cargo builds,
+`cargo metadata --no-deps --frozen` also discovers workspace manifests,
+member source directories and build target paths. Run from the workspace
+root or set top-level `inputs` to replace discovery. Swift sources and resources
 are always added. Keep generated files and symlinks outside the input set.
 Each Swift executable has an independent fingerprint of the ordered sources,
 compiler arguments, architecture, SDK, toolchain and declared environment inputs.
@@ -95,6 +144,10 @@ Changing a resource or signing identity refreshes the package without recompilin
 unchanged Swift code. Changing one helper need not rebuild the host. The first
 build with the new fingerprints compiles all Swift components once. A reused
 image still passes signing, verification and any configured self-test.
+If signing or deployment fails, a retry can reuse a completed Swift image
+after checking its fingerprint, bytes, executable mode and architecture.
+Each component keeps a single pending image, retired after deployment.
+`--force` bypasses Swift reuse.
 Checks do not model all environment variables, external libraries or files read
 by build scripts. Use trusted worktrees and caches.
 

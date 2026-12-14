@@ -46,7 +46,7 @@ pub struct Helper {
 }
 
 impl Helper {
-    fn key(&self) -> String {
+    pub fn key(&self) -> String {
         format!("<swift-helper:{}>", self.name)
     }
 }
@@ -341,7 +341,8 @@ impl Mac {
         &self,
         a: &Bundle,
         contents: &Path,
-        reuse: impl Fn(&str, &Path) -> Result<bool>,
+        attempt: &mut Attempt,
+        mut prepare: impl FnMut(&Helper, &Path, &mut Attempt) -> Result<()>,
     ) -> Result<()> {
         let dest = contents.join("Info.plist");
         if let Some(template) = &self.plist {
@@ -452,12 +453,13 @@ impl Mac {
                 }
             }
             let executable = inner.join("MacOS").join(exe);
-            if !reuse(&h.key(), &executable)? {
-                self.compile(&executable, &h.swift, Some(h))?;
-            }
+            prepare(h, &executable, attempt)?;
             image::verify(&executable, image::HOST, false)?;
+            attempt.phase("signing");
             self.sign(&bundle, false)?;
+            attempt.phase("verification");
             app::verify(&bundle)?;
+            attempt.phase("packaging");
         }
         Ok(())
     }

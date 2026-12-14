@@ -1,5 +1,53 @@
 use super::*;
 
+// Let Cargo resolve member globs and custom target locations. No dependency
+// resolution, build scripts or lockfile writes during a read-only inspection.
+pub fn workspace_inputs(paths: &mut Vec<PathBuf>) -> Result<()> {
+    let data = Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--no-deps", "--frozen"])
+        .output()?;
+    ensure!(
+        data.status.success(),
+        "cannot inspect Cargo workspace: {}",
+        String::from_utf8_lossy(&data.stderr).trim()
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&data.stdout)?;
+    let root = std::env::current_dir()?;
+    let local = |field: &serde_json::Value| -> Result<PathBuf> {
+        let path = Path::new(field.as_str().context("missing Cargo target path")?);
+        Ok(path
+            .strip_prefix(&root)
+            .context("workspace extends outside project; use the workspace root or declare inputs")?
+            .into())
+    };
+    for package in metadata["packages"]
+        .as_array()
+        .context("missing workspace members")?
+    {
+        let manifest = local(&package["manifest_path"])?;
+        let src = manifest
+            .parent()
+            .context("missing package root")?
+            .join("src");
+        paths.push(manifest);
+        if src.try_exists()? {
+            paths.push(src);
+        }
+        for target in package["targets"]
+            .as_array()
+            .context("missing Cargo targets")?
+        {
+            if !matches!(
+                target["kind"][0].as_str(),
+                Some("test" | "bench" | "example")
+            ) {
+                paths.push(local(&target["src_path"])?);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct Products {
     pub bins: BTreeMap<String, PathBuf>,
@@ -111,15 +159,110 @@ fn collect(
     Ok(())
 }
 
+// Cargo may reuse an output after a source restore preserves the old mtime.
+// Only compare declared inputs Cargo actually lists for this particular target.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Evidence {
+    Legacy(String),
+    Product {
+        hash: String,
+        dependencies: Option<String>,
+    },
+}
+
+fn dependency_hash(path: &Path, inputs: &Hashes) -> Result<Option<String>> {
+    let dep = path.with_extension("d");
+    match dep.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(m) => ensure!(m.is_file(), "invalid Cargo dependency file"),
+    }
+    let raw = fs::read_to_string(&dep)?;
+    let (_, deps) = raw
+        .lines()
+        .next()
+        .and_then(|line| line.split_once(": "))
+        .context("invalid Cargo dependency list")?;
+    let root = std::env::current_dir()?;
+    let mut relevant = BTreeMap::new();
+    for escaped in deps.replace("\\ ", "\0").split(' ') {
+        let file = PathBuf::from(escaped.replace('\0', " "));
+        let key = file.strip_prefix(&root).unwrap_or(&file);
+        if let Some(hash) = inputs.get(key) {
+            relevant.insert(key.to_owned(), hash);
+        }
+    }
+    Ok(Some(
+        blake3::hash(&serde_json::to_vec(&relevant)?)
+            .to_hex()
+            .to_string(),
+    ))
+}
+
+fn check_reuse(
+    cache: &Path,
+    old: Option<&Receipt>,
+    inputs: &Hashes,
+    outputs: &Hashes,
+    cached: &[PathBuf],
+) -> Result<BTreeMap<PathBuf, Evidence>> {
+    let mut known: BTreeMap<PathBuf, Evidence> = if cache.try_exists()? {
+        serde_json::from_slice(&fs::read(cache)?)?
+    } else {
+        BTreeMap::new()
+    };
+    for (path, hash) in outputs.iter() {
+        let dependencies = dependency_hash(path, inputs)?;
+        if cached.contains(path) {
+            let (prior, proof) = match known.get(path) {
+                Some(Evidence::Product { hash, dependencies }) => {
+                    (Some(hash), dependencies.clone())
+                }
+                Some(Evidence::Legacy(hash)) => (Some(hash), None),
+                None => (old.and_then(|r| r.outputs.get(path)), None),
+            };
+            ensure!(
+                prior.is_none_or(|value| value == hash),
+                "Cargo reused a changed artifact: {}. Another build may have replaced it. Rebuild the affected package before deploying.",
+                path.display()
+            );
+            let expected = match proof {
+                None if prior.is_some()
+                    && old.is_some_and(|r| r.outputs.get(path) == Some(hash)) =>
+                {
+                    dependency_hash(path, &old.context("missing prior receipt")?.inputs)?
+                }
+                other => other,
+            };
+            ensure!(
+                expected.is_none() || expected == dependencies,
+                "Cargo reported a cache hit with changed dependencies for {}. Rebuild this target in a fresh target directory before publishing.",
+                path.display()
+            );
+        }
+        known.insert(
+            path.clone(),
+            Evidence::Product {
+                hash: hash.clone(),
+                dependencies,
+            },
+        );
+    }
+    Ok(known)
+}
+
 pub fn build(
     cfg: &Recipe,
     opts: &Options,
     old: Option<&Receipt>,
+    inputs: &Hashes,
     outputs: &mut Hashes,
+    attempt: &mut Attempt,
 ) -> Result<Products> {
     let mut products = Products::default();
     let mut cached = Vec::new();
-    if cfg.app.as_ref().is_none_or(|a| a.swift.is_empty()) || !cfg.bins.is_empty() {
+    if cfg.cargo_bins() {
         let mut cmd = Command::new("cargo");
         cmd.arg("build");
         if !opts.debug {
@@ -167,25 +310,12 @@ pub fn build(
     if products.paths().next().is_none() {
         return Ok(products);
     }
+    attempt.data.built = products.paths().count() - cached.len();
+    attempt.phase("verification");
     let cache = Path::new(STATE).join("cargo.json");
-    let mut known: Hashes = if cache.try_exists()? {
-        serde_json::from_slice(&fs::read(&cache)?)?
-    } else {
-        Hashes::new()
-    };
     outputs.extend(snapshot(products.paths().cloned())?);
-    for path in cached {
-        if let Some(hash) = known
-            .get(&path)
-            .or_else(|| old.and_then(|r| r.outputs.get(&path)))
-        {
-            ensure!(
-                outputs.get(&path) == Some(hash),
-                "Cargo reused a changed artifact: {}. Another build may have replaced it. Rebuild the affected package before deploying.",
-                path.display()
-            );
-        }
-    }
+    let known =
+        check_reuse(&cache, old, inputs, outputs, &cached).context(Blocked("cargo_reuse"))?;
     let target = if cfg.app.is_some() {
         image::HOST.to_owned()
     } else {
@@ -197,7 +327,7 @@ pub fn build(
     if let Some(lib) = &products.library {
         image::verify(lib, &target, true)?;
     }
-    known.extend(outputs.clone());
+    attempt.data.reused = cached.len();
     persist(&cache, &known)?;
     Ok(products)
 }

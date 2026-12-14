@@ -19,6 +19,173 @@ fn cli(root: &Path, args: &[&str], success: bool) -> String {
     log
 }
 
+fn report(root: &Path, args: &[&str], success: bool) -> serde_json::Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_smart-build"))
+        .current_dir(root)
+        .args(args)
+        .arg("--json")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CODESIGN_IDENTITY")
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.success(), success, "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON object");
+    assert_eq!(json["schema"], 1);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("smart build "));
+    json
+}
+
+#[test]
+fn automatic_inputs_follow_the_cargo_workspace_layout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let pkg = root.join("tools/utility");
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['tools/*']",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("Cargo.toml"),
+        "[package]\nname='utility'\nversion='0.1.0'\nedition='2021'",
+    )
+    .unwrap();
+    fs::write(pkg.join("src/main.rs"), "mod ui; fn main(){ui::start()}").unwrap();
+    fs::write(pkg.join("src/ui.rs"), "pub fn start(){}").unwrap();
+    assert!(
+        Command::new("cargo")
+            .current_dir(root)
+            .args(["generate-lockfile", "--offline"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    cli(root, &["--plan"], true);
+    assert!(!root.join("target").exists() && !root.join(".smart-build").exists());
+    cli(root, &[], true);
+    fs::write(pkg.join("README.md"), "documentation").unwrap();
+    cli(root, &["--check"], true);
+    fs::write(
+        pkg.join("src/ui.rs"),
+        "pub fn start(){ println!(\"changed\"); }",
+    )
+    .unwrap();
+    assert_eq!(
+        report(root, &["--check"], false)["input_changes"]["rust"],
+        1
+    );
+}
+
+#[test]
+fn read_only_reports_keep_attempts_separate_and_respect_writer_lock() {
+    let tmp = project();
+    let root = tmp.path();
+    let state = root.join(".smart-build");
+    assert_eq!(report(root, &["--status"], true)["status"], "no_receipt");
+    let plan = report(root, &["--plan"], true);
+    assert_eq!(plan["plan"]["cargo_bins"], true);
+    assert_eq!(plan["plan"]["managed_app"], false);
+    assert!(!state.exists());
+    cli(root, &[], true);
+    let first = report(root, &["--check"], true);
+    assert_eq!(first["status"], "verified");
+    assert_eq!(first["last_attempt"]["built"], 1);
+    assert!(first["last_attempt"]["phase_ms"]["cargo"].is_number());
+    cli(root, &[], true);
+    assert_eq!(
+        report(root, &["--status"], true)["last_attempt"]["reused"],
+        1
+    );
+
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(state.join("build.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    for flag in ["--status", "--plan", "--check"] {
+        assert_eq!(report(root, &[flag], false)["status"], "build_active");
+    }
+    cli(root, &[], false);
+    drop(lock);
+
+    fs::write(root.join("src/main.rs"), "fn main( {").unwrap();
+    cli(root, &[], false);
+    let failed = report(root, &["--check"], false);
+    assert_eq!(failed["status"], "inputs_changed");
+    assert_eq!(failed["last_attempt"]["outcome"], "failed");
+    assert_eq!(failed["last_attempt"]["phase"], "cargo");
+    assert_eq!(failed["input_changes"]["rust"], 1);
+    assert_eq!(failed["artifacts_verified"], true);
+    cli(root, &["--verify"], true);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn failed_signing_reuses_only_intact_swift_and_never_claims_deployment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let config = root.join("SmartBuild.toml");
+    let recipe = "[app]\nname='Sample'\nidentifier='test.example.Sample'\nswift=['main.swift']\nself_test=['test']\n";
+    let bad = format!("{recipe}[app.macos]\nsigning_identity='Missing Synthetic Certificate 4489'");
+    fs::write(root.join("main.swift"), "print(1)").unwrap();
+    fs::write(&config, &bad).unwrap();
+    cli(root, &[], false);
+    let status = report(root, &["--status"], true);
+    assert_eq!(status["status"], "no_receipt");
+    assert_eq!(status["last_attempt"]["phase"], "signing");
+    assert!(!root.join("Sample.app").exists());
+    let image = || {
+        fs::read_dir(root.join(".smart-build"))
+            .unwrap()
+            .map(|item| item.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("swift-")
+                    && p.extension().is_none()
+            })
+    };
+    fs::write(image().unwrap(), b"corrupt").unwrap();
+    assert!(cli(root, &[], false).contains("Compiling Swift:"));
+    fs::write(&config, recipe).unwrap();
+    let retry = cli(root, &[], true);
+    assert!(
+        retry.contains("resumed: Swift host") && !retry.contains("Compiling Swift:"),
+        "{retry}"
+    );
+    assert!(image().is_none());
+    let good = report(root, &["--check"], true);
+    assert_eq!(good["bundle_verified"], true);
+    assert_eq!(good["last_attempt"]["self_test_passed"], true);
+    assert_eq!(good["last_attempt"]["outcome"], "deployed");
+
+    let copy = root.join("Other Copy.app");
+    fs::rename(root.join("Sample.app"), &copy).unwrap();
+    let selected = ["--check", "--installed", "Other Copy.app"];
+    assert_eq!(report(root, &selected, true)["status"], "verified");
+    assert_eq!(
+        report(root, &["--check"], false)["status"],
+        "delivery_mismatch"
+    );
+    fs::write(root.join("main.swift"), "print(2)").unwrap();
+    cli(root, &["--stage"], true);
+    let staged = report(root, &selected, false);
+    assert_eq!(staged["status"], "inputs_changed");
+    assert_eq!(staged["last_attempt"]["outcome"], "staged");
+    assert_eq!(staged["bundle_verified"], true);
+    cli(root, &[], true);
+    assert_eq!(
+        report(root, &selected, false)["status"],
+        "delivery_mismatch"
+    );
+    assert_eq!(report(root, &["--check"], true)["status"], "verified");
+    assert!(copy.is_dir());
+}
+
 fn project() -> tempfile::TempDir {
     let tmp = tempfile::Builder::new()
         .prefix("smart build ")
@@ -78,6 +245,62 @@ fn cargo_receipt_tracks_input_drift_and_output_tampering() {
 }
 
 #[test]
+fn changing_one_bin_keeps_the_other_bin_reusable() {
+    let tmp = project();
+    let root = tmp.path();
+    fs::create_dir(root.join("src/bin")).unwrap();
+    let helper = root.join("src/bin/helper.rs");
+    fs::write(&helper, "fn main() {}").unwrap();
+    cli(root, &[], true);
+    fs::write(&helper, "fn main(){println!(\"changed\");}").unwrap();
+    cli(root, &[], true);
+    let status = report(root, &["--check"], true);
+    assert_eq!(status["last_attempt"]["input_changes"]["rust"], 1);
+    assert_eq!(status["last_attempt"]["built"], 1);
+    assert_eq!(status["last_attempt"]["reused"], 1);
+}
+
+#[test]
+fn cached_binary_cannot_certify_a_backdated_source_edit() {
+    let tmp = project();
+    let root = tmp.path();
+    let source = root.join("src/main.rs");
+    let before = source.metadata().unwrap().modified().unwrap();
+    cli(root, &[], true);
+    let proof = root.join(".smart-build/receipt.json");
+    let original = fs::read(&proof).unwrap();
+    fs::write(&source, r#"fn main(){println!("two");}"#).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_modified(before)
+        .unwrap();
+    // Some toolchains notice content changes independently. Either rebuild or refuse.
+    let output = Command::new(env!("CARGO_BIN_EXE_smart-build"))
+        .current_dir(root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .unwrap();
+    if output.status.success() {
+        let exe = root
+            .join("target/release")
+            .join(format!("worker{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(
+            String::from_utf8_lossy(&Command::new(exe).output().unwrap().stdout).trim(),
+            "two"
+        );
+    } else {
+        assert!(String::from_utf8_lossy(&output.stderr).contains("changed dependencies"));
+        assert_eq!(original, fs::read(proof).unwrap());
+        let failure = report(root, &["--check"], false);
+        assert_eq!(failure["last_attempt"]["reason"], "cargo_reuse");
+        assert_eq!(failure["last_attempt"]["reused"], 0);
+    }
+}
+
+#[test]
 fn recipe_rejects_invalid_paths_and_unknown_options() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("SmartBuild.toml");
@@ -119,6 +342,11 @@ fn mixed_app_rejects_failed_self_test_and_unmanaged_changes() {
     assert_ne!(fs::read(&host).unwrap(), old);
     cli(root, &["--verify"], true);
     fs::write(app.join("extra"), "unmanaged").unwrap();
+    assert_eq!(
+        report(root, &["--plan"], true)["status"],
+        "delivery_mismatch"
+    );
+    assert!(cli(root, &["--plan"], true).contains("Delivery needs attention"));
     assert!(cli(root, &["--force"], false).contains("unmanaged"));
     assert!(app.join("extra").exists());
     cli(root, &["--verify"], false);
@@ -155,6 +383,10 @@ fn running_rust_app_defers_refresh_and_keeps_its_receipt() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(root.join("ready").is_file());
+    assert_eq!(
+        report(root, &["--status"], true)["runtime"],
+        "process_observed"
+    );
     fs::write(root.join("src/main.rs"), "fn main(){}").unwrap();
     let out = cli(root, &[], false);
     child.kill().unwrap();
@@ -515,6 +747,9 @@ fn revision_pin_checked_before_any_work_including_nested_workspaces() {
                 "{log}"
             );
         }
+        let blocked = report(&nested, &["--status"], false);
+        assert_eq!(blocked["status"], "blocked");
+        assert_eq!(blocked["reason"], "builder_pin");
         assert!(!nested.join(".smart-build").exists());
     }
     let revision = env!("SMART_BUILD_REVISION");
