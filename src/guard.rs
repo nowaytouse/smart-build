@@ -1,6 +1,7 @@
 //! Coordination with a cooperating macOS application and its detached writers.
 use super::*;
 use std::ffi::{CStr, OsStr};
+use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -130,6 +131,74 @@ impl Coordination {
     }
 }
 
+// Only one compiler group per user takes the full budget. Other projects
+// keep making progress and reassess at the next compiler invocation.
+pub fn compiler_jobs(requested: Option<NonZeroUsize>) -> (Option<NonZeroUsize>, Vec<fs::File>) {
+    let slot = Coordination {
+        lock_directory: "Library/Caches/nowaytouse.smart-build/parallelism".into(),
+        flock: vec!["compiler.lock".into()],
+        ..Coordination::default()
+    };
+    let held = match slot.acquire() {
+        Ok(held) => held,
+        Err(error) => {
+            if !matches!(
+                error.downcast_ref::<std::fs::TryLockError>(),
+                Some(std::fs::TryLockError::WouldBlock)
+            ) {
+                eprintln!("Compiler coordination unavailable: {error:#}");
+            }
+            Vec::new()
+        }
+    };
+    let pressure = Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.memorystatus_vm_pressure_level"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok()?.trim().parse().ok());
+    let jobs = budget(requested, !held.is_empty(), pressure);
+    if let Some(limit) = jobs
+        && jobs != requested
+    {
+        eprintln!(
+            "Compiler jobs limited to {} ({})",
+            limit,
+            if held.is_empty() {
+                "shared compiler slot unavailable"
+            } else {
+                "memory pressure"
+            }
+        );
+    }
+    (jobs, held)
+}
+
+fn budget(
+    requested: Option<NonZeroUsize>,
+    exclusive: bool,
+    pressure: Option<u8>,
+) -> Option<NonZeroUsize> {
+    match (exclusive, pressure) {
+        (false, _) | (_, Some(4)) => Some(NonZeroUsize::MIN),
+        (true, Some(2)) => {
+            NonZeroUsize::new(requested.unwrap_or(NonZeroUsize::MIN).get().div_ceil(2))
+        }
+        _ => requested,
+    }
+}
+
+#[test]
+fn compiler_pressure_only_reduces_parallelism() {
+    let jobs = NonZeroUsize::new;
+    assert_eq!(budget(jobs(5), true, Some(1)), jobs(5));
+    assert_eq!(budget(jobs(5), true, Some(2)), jobs(3));
+    assert_eq!(budget(jobs(1), true, Some(2)), jobs(1));
+    assert_eq!(budget(jobs(5), true, Some(4)), jobs(1));
+    assert_eq!(budget(jobs(5), false, None), jobs(1));
+    assert_eq!(budget(None, true, None), None);
+}
+
 fn active_processes(root: &Path) -> Result<Vec<(i32, PathBuf)>> {
     // SAFETY: null requests the count. Both subsequent buffers are sized in bytes.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
@@ -205,6 +274,25 @@ pub fn idle(path: &Path, app: &Bundle) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compiler_slot_is_released_between_commands() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let cfg = Coordination {
+            lock_directory: "build/parallelism".into(),
+            flock: vec!["compiler.lock".into()],
+            ..Default::default()
+        };
+        let first = cfg.acquire_at(home.path())?;
+        let second = cfg.acquire_at(home.path()).unwrap_err();
+        assert!(matches!(
+            second.downcast_ref::<fs::TryLockError>(),
+            Some(fs::TryLockError::WouldBlock)
+        ));
+        drop(first);
+        assert_eq!(cfg.acquire_at(home.path())?.len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn locks_exclude_active_tasks_and_reject_symlinks() -> Result<()> {
         let home = tempfile::tempdir()?;

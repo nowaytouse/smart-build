@@ -27,6 +27,8 @@ impl Package {
         }
         let mut cmd = Command::new("swift");
         cmd.args(["build", "-c", "release", "--product", &self.product]);
+        #[cfg(target_os = "macos")]
+        let (jobs, _slot) = guard::compiler_jobs(jobs);
         if let Some(jobs) = jobs {
             cmd.arg("--jobs").arg(jobs.to_string());
         }

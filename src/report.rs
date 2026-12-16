@@ -21,6 +21,8 @@ pub struct Summary {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cargo_products: BTreeMap<String, String>,
     pub self_test_passed: Option<bool>,
+    #[serde(default)]
+    pub publication_resumed: bool,
     pub phase_ms: BTreeMap<String, u64>,
     pub input_changes: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -37,10 +39,62 @@ struct Sample {
     input_changes: BTreeMap<String, usize>,
     built: usize,
     reused: usize,
+    #[serde(default)]
+    publication_resumed: bool,
+    #[serde(default)]
+    cargo_built: Option<bool>,
+}
+
+impl Sample {
+    fn kind(&self) -> &'static str {
+        if self.publication_resumed {
+            return "publication_retry";
+        }
+        if self.phase_ms.is_empty() && self.input_changes.is_empty() {
+            return "unclassified";
+        }
+        if self.input_changes.len() == 1 && self.input_changes.contains_key("revision") {
+            return if self.built == 0 {
+                "revision_only"
+            } else {
+                "revision_rebuilt"
+            };
+        }
+        if self.phase_ms.contains_key("external") {
+            return "external";
+        }
+        if self.phase_ms.contains_key("swiftpm") {
+            return "swiftpm";
+        }
+        if self.built == 0 {
+            return if self.input_changes.is_empty() {
+                "cached"
+            } else {
+                "repackaged"
+            };
+        }
+        if self.reused == 0 {
+            return "full";
+        }
+        match (self.phase_ms.contains_key("swift"), self.cargo_built) {
+            (true, Some(true)) => "mixed",
+            (true, Some(false)) => "swift_incremental",
+            (true, None) => "unclassified",
+            (false, _) => "rust_incremental",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Group {
+    sample_count: usize,
+    median_ms: u64,
 }
 
 #[derive(Serialize)]
 struct History {
+    latest_kind: &'static str,
+    groups: BTreeMap<&'static str, Group>,
     sample_count: usize,
     median_ms: u64,
     median_phase_ms: BTreeMap<String, u64>,
@@ -55,9 +109,16 @@ fn median(mut times: Vec<u64>) -> u64 {
 }
 
 fn history(samples: &[Sample]) -> Option<History> {
-    let (latest, prior) = samples.split_first()?;
+    let latest = samples.first()?;
+    let latest_kind = latest.kind();
+    let mut groups = BTreeMap::<_, Vec<u64>>::new();
     let mut phases = BTreeMap::<String, Vec<u64>>::new();
     for sample in samples {
+        let kind = sample.kind();
+        groups.entry(kind).or_default().push(sample.elapsed_ms);
+        if kind != latest_kind {
+            continue;
+        }
         // Older receipts only retained the aggregate Cargo time.
         if sample.cargo_ms > 0 || sample.phase_ms.contains_key("cargo") {
             phases
@@ -71,14 +132,27 @@ fn history(samples: &[Sample]) -> Option<History> {
             }
         }
     }
+    let prior = &groups[latest_kind][1..];
+    let latest_delta_ms = (!prior.is_empty() && latest_kind != "unclassified")
+        .then(|| i128::from(latest.elapsed_ms) - i128::from(median(prior.to_vec())));
     Some(History {
+        latest_kind,
+        groups: groups
+            .into_iter()
+            .map(|(kind, times)| {
+                (
+                    kind,
+                    Group {
+                        sample_count: times.len(),
+                        median_ms: median(times),
+                    },
+                )
+            })
+            .collect(),
         sample_count: samples.len(),
         median_ms: median(samples.iter().map(|s| s.elapsed_ms).collect()),
         median_phase_ms: phases.into_iter().map(|(k, v)| (k, median(v))).collect(),
-        latest_delta_ms: (!prior.is_empty()).then(|| {
-            i128::from(latest.elapsed_ms)
-                - i128::from(median(prior.iter().map(|s| s.elapsed_ms).collect()))
-        }),
+        latest_delta_ms,
         latest_cargo_percent: if latest.elapsed_ms != 0
             && (latest.cargo_ms > 0 || latest.phase_ms.contains_key("cargo"))
         {
@@ -93,13 +167,16 @@ fn history(samples: &[Sample]) -> Option<History> {
 fn history_combines_cargo_steps_without_inventing_missing_timings() {
     let mut summary = Summary {
         outcome: "deployed".into(),
+        input_changes: [("revision".into(), 1)].into(),
         phase_ms: [
             ("cargo".into(), 3),
             ("cargo_library".into(), 5),
             ("signing".into(), 2),
         ]
         .into(),
-        samples: serde_json::from_str(r#"[{"elapsed_ms":20,"cargo_ms":16,"built":2,"reused":0}]"#)
+        samples: serde_json::from_str(r#"[{"elapsed_ms":20,"cargo_ms":16,"input_changes":{"revision":1},"built":0,"reused":2},
+                {"elapsed_ms":900,"cargo_ms":800,"input_changes":{"revision":1},"built":10,"reused":2},
+                {"elapsed_ms":400,"cargo_ms":300,"built":2,"reused":0}]"#)
             .unwrap(),
         ..Summary::default()
     };
@@ -108,6 +185,9 @@ fn history_combines_cargo_steps_without_inventing_missing_timings() {
     assert_eq!(stats.median_phase_ms["cargo"], 12);
     assert_eq!(stats.median_phase_ms["signing"], 2);
     assert_eq!(stats.latest_delta_ms, Some(-10));
+    assert_eq!(stats.groups["revision_only"].median_ms, 15);
+    assert_eq!(stats.groups["revision_rebuilt"].sample_count, 1);
+    assert_eq!(stats.groups["unclassified"].sample_count, 1);
     assert_eq!(stats.latest_cargo_percent, Some(80.0));
 }
 
@@ -131,6 +211,8 @@ impl Summary {
                     .sum(),
                 phase_ms: self.phase_ms.clone(),
                 input_changes: self.input_changes.clone(),
+                publication_resumed: self.publication_resumed,
+                cargo_built: Some(self.cargo_products.values().any(|value| value == "built")),
                 built: self.built,
                 reused: self.reused,
             },
@@ -335,6 +417,11 @@ pub fn inspect(
     let tools = origin
         .filter(|_| opts.plan)
         .and_then(provenance::Origin::toolchain_changes);
+    let sdk_build = opts.plan.then(provenance::sdk_build).flatten();
+    let sdk_changed = sdk_build
+        .as_ref()
+        .zip(origin.and_then(|o| o.sdk_build.as_ref()))
+        .map(|(now, saved)| now != saved);
     let changes = changes(old, inputs, !opts.json);
     let mut affected = BTreeMap::<&str, usize>::new();
     if let Some(r) = old {
@@ -402,7 +489,7 @@ pub fn inspect(
                 "plan": opts.plan.then(|| serde_json::json!({
                     "cargo_bins":cfg.cargo_bins(), "cdylib":cfg.cdylib.is_some(),
                     "managed_app":cfg.app.is_some(),
-                    "changed_rust_tools":tools,
+                    "changed_rust_tools":tools, "sdk_build":sdk_build, "sdk_changed":sdk_changed,
                     "swift_host":cfg.app.as_ref().is_some_and(|a| !a.swift.is_empty()),
                     "self_test_configured":cfg.app.as_ref().is_some_and(|a| !a.self_test.is_empty()),
                     "jobs": cfg.jobs
@@ -437,6 +524,9 @@ pub fn inspect(
         }
         if opts.plan {
             describe(cfg, opts, old)?;
+            if sdk_changed == Some(true) {
+                println!("SDK build changed since the last successful build.");
+            }
             if let Some(tools) = tools.filter(|names| !names.is_empty()) {
                 println!(
                     "Tool versions changed since the last build: {}",
@@ -481,11 +571,18 @@ pub fn inspect(
             }
             if let Some(stats) = history(&samples) {
                 println!(
-                    "Last {} successful builds: median {} ms (excluding staged and unchanged apps).",
-                    stats.sample_count, stats.median_ms
+                    "Last {} successful builds by type (excluding staged and unchanged apps):",
+                    stats.sample_count
                 );
+                for (kind, group) in stats.groups {
+                    println!(
+                        "  {kind}: {} samples, median {} ms",
+                        group.sample_count, group.median_ms
+                    );
+                }
+                println!("Latest successful build: {}", stats.latest_kind);
                 if let Some(delta) = stats.latest_delta_ms {
-                    println!("  Latest vs prior median: {delta:+} ms");
+                    println!("  Change vs prior median of this type: {delta:+} ms");
                 }
                 if let Some(share) = stats.latest_cargo_percent {
                     println!("  Cargo share of latest successful build: {share:.1}%");
@@ -532,6 +629,9 @@ pub fn inspect(
                     for (reason, count) in summary.input_changes {
                         println!("  {reason}: {count} changed");
                     }
+                }
+                if summary.publication_resumed {
+                    println!("  Resumed publication of a verified candidate.");
                 }
                 for (step, ms) in summary.phase_ms {
                     println!("  {step}: {ms} ms");

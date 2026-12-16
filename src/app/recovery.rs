@@ -60,6 +60,26 @@ fn contents(path: &Path, dest: &Path) -> Result<Option<Hashes>> {
     }
 }
 
+pub(super) fn candidate_dir(name: &str) -> Result<PathBuf> {
+    ensure!(
+        name.strip_prefix("candidate-")
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric())),
+        "invalid candidate directory"
+    );
+    Ok(Path::new(STATE).join(name))
+}
+
+pub(super) fn private_candidate(name: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = candidate_dir(name)?;
+    let meta = dir.symlink_metadata()?;
+    ensure!(
+        meta.is_dir() && meta.mode() & 0o077 == 0 && meta.uid() == unsafe { libc::getuid() },
+        "invalid private staging directory"
+    );
+    Ok(dir)
+}
+
 pub(crate) fn reconcile(a: &Bundle, receipt: Option<&Receipt>, inspect_only: bool) -> Result<()> {
     let path = marker(a);
     match path.symlink_metadata() {
@@ -74,13 +94,7 @@ pub(crate) fn reconcile(a: &Bundle, receipt: Option<&Receipt>, inspect_only: boo
     );
     let job: Journal =
         serde_json::from_slice(&fs::read(&path)?).context("invalid publication journal")?;
-    ensure!(
-        job.candidate
-            .strip_prefix("candidate-")
-            .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric())),
-        "invalid candidate directory"
-    );
-    let dir = Path::new(STATE).join(&job.candidate);
+    let dir = candidate_dir(&job.candidate)?;
     let dest = PathBuf::from(format!("{}.app", a.name));
     let staged = dir.join(&dest);
     let _locks = a.coordination.acquire()?;

@@ -325,6 +325,7 @@ impl Mac {
     ) -> Result<()> {
         println!("Compiling Swift: {}", host.display());
         let mut command = self.swift_command(sources, helper)?;
+        let (jobs, _slot) = guard::compiler_jobs(jobs);
         if let Some(jobs) = jobs {
             command.arg("-j").arg(jobs.to_string());
         }

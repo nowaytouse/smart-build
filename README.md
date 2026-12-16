@@ -60,6 +60,9 @@ Cargo.lock first. Cargo controls compilation and dependency freshness.
 | `smart-build -j 3` | Limit Cargo, SwiftPM and swiftc workers for this build, overriding the recipe's job count. |
 | `smart-build --stage` | Build and test a private candidate. Keep it for inspection without updating the installed app or its receipt. |
 | `smart-build --stage --from-installed` | Repackage a verified managed macOS app without compiling, even after removing `target`. |
+| `smart-build --stage --from-installed=rust` | Keep verified Rust products while refreshing Swift or resources in a private preview. |
+| `smart-build --cache` | Show logical bytes in a managed app’s local build state and mark verified previews. |
+| `smart-build --prune-staged candidate-ABC123` | Delete one verified, idle preview by its exact directory name. |
 | `smart-build --adopt` | One-time migration of a signed same-ID, same-executable app with no receipt. Retain the old app at the printed backup path. |
 | `smart-build --force` | Reassemble a managed app, retaining Cargo's cache. |
 
@@ -100,6 +103,19 @@ If the evidence is missing or has changed, it stops. Use a normal build to
 compile changed sources. The staged copy cannot replace an installation or
 populate Cargo's cache.
 
+With a receipt from 0.8 or newer, `--stage --from-installed=rust` also accepts
+isolated edits to Swift sources and packaged resources. Declare Rust inputs
+explicitly, including Cargo.toml and Cargo.lock. Each product needs recorded
+Cargo dependency evidence. A resource read by Rust, changed compiler or SDK,
+changed declared environment, or a changed configured Git revision requires a
+normal build. `--plan` reports Rust tool and SDK drift when evidence exists.
+
+Use `--cache` to list local state sizes before running `--prune-staged`.
+Only explicit previews created by 0.8 or newer qualify. The command checks
+the directory, preview receipt, contents, modes, signature and observed
+processes again under the project lock. It leaves backups, interrupted
+deployments, unrecognized directories and Cargo's target tree alone.
+
 For automation, `--plan`, `--status` and `--check` accept `--json`. Read the
 single schema 1 object on stdout. Human diagnostics on stderr can include
 local paths. Use `--check` as a gate. It exits successfully only for
@@ -138,8 +154,10 @@ event. It never stops a compiler purely for being quiet. For automation, use
 event precedes independent verification. Check the final event and exit code.
 The local attempt record also keeps the most recent 30 successful build
 timings and component counts, excluding staging and unchanged apps.
-`--status` compares the latest duration with the previous median and shows
-the Cargo share and phase medians. Missing timings are excluded. The last
+`--status` groups samples by actual work. Only earlier builds of the same
+type contribute to the latest delta. With no comparable sample the delta
+is absent. Phase medians use that type and exclude missing timings. JSON
+retains the aggregate median and adds `history.groups` and `latest_kind`. The last
 attempt records the active phase and reports each verified Cargo product as
 `built`, `reused` or `installed`.
 
@@ -208,6 +226,22 @@ If signing or deployment fails, a retry can reuse a completed Swift image
 after checking its fingerprint, bytes, executable mode and architecture.
 Each component keeps a single pending image, retired after deployment.
 `--force` bypasses Swift reuse.
+
+If a signed, verified candidate cannot be published, run `smart-build` again.
+For one hour from verification a normal retry can reuse the candidate after
+Cargo checks its products. The receipt binds declared inputs, builder, tools,
+OS build, previous installation and candidate contents and modes. Changed
+or expired evidence requires fresh packaging and any configured self-test.
+A retry checks the signature, waits for an idle destination and verifies the
+published files. Look for `last_attempt.publication_resumed` in JSON.
+`--stage`, `--force` and `--adopt` do not publish a saved candidate.
+
+On macOS each Cargo, SwiftPM and swiftc invocation checks a per-user compiler
+lock and current memory pressure. A concurrent project or critical pressure
+limits the new invocation to one job. A warning halves an explicit Smart Build
+job limit rounded up, or uses one job if unspecified. The next invocation
+reassesses the budget. Running compilers keep their existing limits.
+
 Checks do not model all environment variables, external libraries or files read
 by build scripts. Use trusted worktrees and caches.
 

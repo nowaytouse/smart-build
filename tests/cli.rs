@@ -121,7 +121,9 @@ fn read_only_reports_keep_attempts_separate_and_respect_writer_lock() {
     assert_eq!(failed["recent_builds"][0]["reused"], 1);
     assert_eq!(failed["history"]["sample_count"], 2);
     assert!(failed["history"]["median_phase_ms"]["cargo"].is_number());
-    assert!(failed["history"]["latest_delta_ms"].is_number());
+    assert_eq!(failed["history"]["latest_kind"], "cached");
+    assert_eq!(failed["history"]["groups"]["full"]["sample_count"], 1);
+    assert!(failed["history"]["latest_delta_ms"].is_null());
     assert_eq!(failed["input_changes"]["rust"], 1);
     assert_eq!(failed["artifacts_verified"], true);
     cli(root, &["--verify"], true);
@@ -424,6 +426,33 @@ fn installed_delivery_survives_evicted_build_products() {
     );
     assert_eq!(staged["last_attempt"]["built"], 0);
     assert!(!root.join("target").exists());
+    let preview = Path::new(
+        log.lines()
+            .find_map(|l| l.strip_prefix("Verified candidate (not deployed): "))
+            .unwrap(),
+    )
+    .parent()
+    .unwrap();
+    let name = preview.file_name().unwrap().to_str().unwrap();
+    let prune = ["--prune-staged", name];
+    let state = root.join(".smart-build");
+    let backup = state.join("candidate-Backup");
+    fs::create_dir(&backup).unwrap();
+    fs::write(backup.join("keep"), "mine").unwrap();
+    let listing = cli(root, &["--cache"], true);
+    assert!(
+        listing.contains("verified preview") && listing.contains("protected"),
+        "{listing}"
+    );
+    cli(root, &["--prune-staged", "candidate-Backup"], false);
+    cli(root, &["--prune-staged", "../Sample.app"], false);
+    let changed = preview.join("Sample.app/extra");
+    fs::write(&changed, "unexpected").unwrap();
+    cli(root, &prune, false);
+    fs::remove_file(&changed).unwrap();
+    cli(root, &prune, true);
+    assert!(!preview.exists());
+    assert!(backup.join("keep").exists() && !root.join("target").exists());
     cli(root, &["--from-installed"], false);
     fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
     assert!(cli(root, &stage, false).contains("inputs changed"));
@@ -568,6 +597,65 @@ fn completed_bins_survive_a_later_cdylib_failure() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn installed_rust_survives_gui_changes_but_not_shared_inputs() {
+    let tmp = project();
+    let root = tmp.path();
+    fs::write(
+        root.join("SmartBuild.toml"),
+        r#"bins=['worker']
+inputs=['src','Cargo.toml','Cargo.lock']
+[app]
+name='Demo'
+identifier='test.example.reuse'
+swift=['main.swift']
+resources=['badge','shared']
+self_test=['--self-test']"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() { println!("{}",include_str!("../shared")); }"#,
+    )
+    .unwrap();
+    fs::write(root.join("badge"), "first").unwrap();
+    fs::write(root.join("shared"), "original").unwrap();
+    fs::write(root.join("main.swift"), "print(\"host one\")").unwrap();
+    cli(root, &[], true);
+    let receipt = root.join(".smart-build/app-Demo.json");
+    let before = fs::read(&receipt).unwrap();
+    fs::remove_dir_all(root.join("target")).unwrap();
+    let args = ["--stage", "--from-installed=rust"];
+    fs::write(root.join("badge"), "second").unwrap();
+    let log = cli(root, &args, true);
+    assert!(
+        log.contains("cached: Swift host") && log.contains("host one"),
+        "{log}"
+    );
+    fs::write(root.join("main.swift"), "print(\"host two\")").unwrap();
+    assert!(cli(root, &["--stage", "--from-installed"], false).contains("inputs changed"));
+    let log = cli(root, &args, true);
+    assert!(
+        log.contains("Compiling Swift") && log.contains("host two"),
+        "{log}"
+    );
+    let status = report(root, &["--status"], true);
+    assert_eq!(
+        status["last_attempt"]["cargo_products"]["worker"],
+        "installed"
+    );
+    assert_eq!(status["last_attempt"]["built"], 1);
+    assert_eq!(status["last_attempt"]["self_test_passed"], true);
+    fs::write(root.join("shared"), "changed").unwrap();
+    assert!(cli(root, &args, false).contains("cannot be isolated from Rust"));
+    fs::write(root.join("shared"), "original").unwrap();
+    fs::write(root.join("src/main.rs"), "fn main(){}").unwrap();
+    assert!(cli(root, &args, false).contains("cannot be isolated from Rust"));
+    assert_eq!(fs::read(&receipt).unwrap(), before);
+    assert!(!root.join("target").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn mixed_app_rejects_failed_self_test_and_unmanaged_changes() {
     let tmp = project();
     let root = tmp.path();
@@ -613,12 +701,13 @@ fn running_rust_app_defers_refresh_and_keeps_its_receipt() {
     let root = tmp.path();
     fs::write(
         root.join("SmartBuild.toml"),
-        "bins=['worker']\n[app]\nname='Running'\nidentifier='test.example.running'",
+        "bins=['worker']\n[app]\nname='Running'\nidentifier='test.example.running'\nself_test=['test']",
     )
     .unwrap();
     fs::write(
         root.join("src/main.rs"),
         r#"fn main(){
+        if std::env::args().nth(1).is_some() { return; }
         std::fs::write("ready","").unwrap();
         std::thread::sleep(std::time::Duration::from_secs(20));
     }"#,
@@ -641,15 +730,46 @@ fn running_rust_app_defers_refresh_and_keeps_its_receipt() {
         report(root, &["--status"], true)["runtime"],
         "process_observed"
     );
-    fs::write(root.join("src/main.rs"), "fn main(){}").unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main(){
+        assert!(!std::path::Path::new("checked").exists(), "self-test ran twice");
+        std::fs::write("checked","").unwrap();
+    }"#,
+    )
+    .unwrap();
     let out = cli(root, &[], false);
+    assert!(out.contains("deployment deferred"), "{out}");
+    let ticket: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join(".smart-build/retry-Running.json")).unwrap())
+            .unwrap();
+    let extra = root
+        .join(".smart-build")
+        .join(ticket["candidate"].as_str().unwrap())
+        .join("Running.app/extra");
+    fs::write(&extra, "unexpected content").unwrap();
+    fs::remove_file(root.join("checked")).unwrap();
+    let rejected = cli(root, &[], false);
     child.kill().unwrap();
     child.wait().unwrap();
-    assert!(out.contains("deployment deferred"), "{out}");
+    assert!(
+        rejected.contains("Candidate cannot be reused") && rejected.contains("deployment deferred"),
+        "{rejected}"
+    );
+    assert!(extra.exists());
     assert_eq!(fs::read(&host).unwrap(), prior);
     assert_eq!(fs::read(&receipt).unwrap(), prior_receipt);
-    assert!(cli(root, &[], true).contains("Deployed"));
+    assert!(root.join("checked").exists());
+    let retry = cli(root, &[], true);
+    assert!(
+        retry.contains("Resuming verified candidate") && retry.contains("Deployed"),
+        "{retry}"
+    );
+    assert!(!retry.contains("Running Running self-test"));
+    assert!(!root.join(".smart-build/retry-Running.json").exists());
     assert_ne!(fs::read(&host).unwrap(), prior);
+    let status = report(root, &["--check"], true);
+    assert_eq!(status["last_attempt"]["publication_resumed"], true);
 }
 
 #[cfg(target_os = "macos")]

@@ -29,8 +29,14 @@ mod swiftpm;
 #[cfg(target_os = "macos")]
 mod uuid;
 
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum Installed {
+    All,
+    Rust,
+}
+
 #[derive(Parser)]
-#[command(version=concat!(env!("CARGO_PKG_VERSION"), " (", env!("SMART_BUILD_REVISION"), ")"),about, group=clap::ArgGroup::new("mode").args(["plan","check","status","verify","verify_binary","force","adopt","stage"]), group=clap::ArgGroup::new("inspection").args(["plan","check","status"]),
+#[command(version=concat!(env!("CARGO_PKG_VERSION"), " (", env!("SMART_BUILD_REVISION"), ")"),about, group=clap::ArgGroup::new("mode").args(["plan","check","status","verify","verify_binary","force","adopt","stage","cache","prune_staged"]), group=clap::ArgGroup::new("inspection").args(["plan","check","status"]),
 group=clap::ArgGroup::new("destination_check").args(["status","check","verify"]))]
 struct Options {
     /// Project root (defaults to the current directory)
@@ -40,7 +46,7 @@ struct Options {
     #[arg(long)]
     config: Option<PathBuf>,
     /// Write live phase, component and heartbeat events to a new JSONL file
-    #[arg(long, conflicts_with_all=["inspection","verify","verify_binary"],value_name="NEW_JSONL")]
+    #[arg(long, conflicts_with_all=["inspection","verify","verify_binary","cache","prune_staged"],value_name="NEW_JSONL")]
     events: Option<PathBuf>,
     /// Limit Cargo, SwiftPM and swiftc workers for this invocation
     #[arg(short='j',long,conflicts_with_all=["verify","verify_binary"])]
@@ -78,9 +84,15 @@ struct Options {
     /// Build a verified candidate in private staging without publishing it
     #[arg(long)]
     stage: bool,
-    /// Repackage verified installed components in private staging without compiling
-    #[arg(long, requires = "stage")]
-    from_installed: bool,
+    /// Repackage verified components without compiling, or use =rust to allow Swift rebuilds
+    #[arg(long, requires = "stage", num_args=0..=1, require_equals=true, default_missing_value="all")]
+    from_installed: Option<Installed>,
+    /// Report project state bytes and retained macOS candidates without removing files
+    #[arg(long)]
+    cache: bool,
+    /// Remove one intact, idle --stage preview by directory name from --cache
+    #[arg(long, value_name = "CANDIDATE")]
+    prune_staged: Option<String>,
     /// Replace a verified same-ID legacy app once, preserving its previous bundle
     #[arg(long)]
     adopt: bool,
@@ -366,6 +378,9 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
         "RUSTC",
         "RUSTC_WRAPPER",
         "RUSTC_WORKSPACE_WRAPPER",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "SDKROOT",
+        "DEVELOPER_DIR",
     ]
     .into_iter()
     .filter(|key| (cfg.cargo_bins() || cfg.cdylib.is_some()) && std::env::var_os(key).is_some());
@@ -533,7 +548,7 @@ fn execute(opts: &Options) -> Result<bool> {
             .context("missing required SmartBuild.lock")
             .context(Blocked("builder_pin"))?;
     }
-    let read_only = opts.plan || opts.check || opts.verify || opts.status;
+    let read_only = opts.plan || opts.check || opts.verify || opts.status || opts.cache;
     let _lock = project_lock(state, read_only)?;
     let receipt = state.join(if let Some(app) = &cfg.app {
         format!("app-{}.json", app.name)
@@ -570,8 +585,16 @@ fn execute(opts: &Options) -> Result<bool> {
     }
     #[cfg(target_os = "macos")]
     if let Some(a) = &cfg.app {
-        app::recovery::reconcile(a, previous.as_ref(), read_only || opts.stage)
-            .context(Blocked("publication_recovery"))?;
+        app::recovery::reconcile(
+            a,
+            previous.as_ref(),
+            read_only || opts.stage || opts.prune_staged.is_some(),
+        )
+        .context(Blocked("publication_recovery"))?;
+        if opts.cache || opts.prune_staged.is_some() {
+            app::staged::manage(a, opts.prune_staged.as_deref())?;
+            return Ok(true);
+        }
     }
     if opts.verify {
         if cfg.external.is_none() {
@@ -657,11 +680,11 @@ fn execute(opts: &Options) -> Result<bool> {
                     outputs.extend(snapshot([e.bundle.clone()])?);
                 }
             } else {
-                let artifacts = if opts.from_installed {
+                let artifacts = if let Some(_mode) = opts.from_installed {
                     #[cfg(not(target_os = "macos"))]
                     anyhow::bail!("installed components require macOS");
                     #[cfg(target_os = "macos")]
-                    app::installed_products(&cfg, previous.as_ref(), &before, attempt)?
+                    app::installed_products(&cfg, previous.as_ref(), &before, _mode, attempt)?
                 } else {
                     if cfg.cargo_bins() || cfg.cdylib.is_some() {
                         attempt.phase("cargo");
@@ -677,7 +700,7 @@ fn execute(opts: &Options) -> Result<bool> {
                     )?
                 };
                 attempt.phase("verification");
-                if !opts.from_installed && !artifacts.bins.is_empty() {
+                if opts.from_installed.is_none() && !artifacts.bins.is_empty() {
                     println!("Cargo executables: {}", artifacts.bins.len());
                 }
                 if let Some(a) = &cfg.app {
@@ -690,7 +713,7 @@ fn execute(opts: &Options) -> Result<bool> {
                                 inputs(&cfg, &config)? == before,
                                 "inputs changed during build"
                             );
-                            if opts.from_installed {
+                            if opts.from_installed.is_some() {
                                 app::verify_at(
                                     a,
                                     previous.as_ref().context("missing receipt")?,
@@ -703,6 +726,8 @@ fn execute(opts: &Options) -> Result<bool> {
                             app::Deployment {
                                 a,
                                 products: &artifacts,
+                                outputs: &outputs,
+                                origin: &origin,
                                 old: previous.as_ref(),
                                 inputs: &before,
                                 opts,
@@ -843,8 +868,9 @@ fn validate_recipe(cfg: &Recipe, opts: &Options) -> Result<()> {
         }
     }
     ensure!(
-        !(opts.force || opts.adopt || opts.stage) || cfg.app.is_some(),
-        "--force, --adopt and --stage require a managed app"
+        !(opts.force || opts.adopt || opts.stage || opts.cache || opts.prune_staged.is_some())
+            || cfg.app.is_some(),
+        "this option requires a managed app"
     );
     Ok(())
 }

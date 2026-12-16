@@ -1,6 +1,8 @@
 use super::*;
 mod checkpoint;
 pub(crate) mod recovery;
+mod retry;
+pub(crate) mod staged;
 use crate::{publish::publish_app_bundle, uuid::macho_image_ids};
 use std::os::unix::fs::PermissionsExt;
 
@@ -163,19 +165,87 @@ fn worker_path(a: &Bundle, contents: &Path, name: &str) -> PathBuf {
     contents.join(dir).join(filename)
 }
 
+// An explicit Rust input list keeps native sources separate. A Cargo .d
+// reference takes precedence even when a file is also a native resource.
+fn verify_rust_scope(cfg: &Recipe, a: &Bundle, old: &Receipt, inputs: &Hashes) -> Result<()> {
+    ensure!(
+        !cfg.inputs.is_empty()
+            && (cfg.cargo_bins() || cfg.cdylib.is_some())
+            && inputs.contains_key(Path::new("Cargo.toml"))
+            && inputs.contains_key(Path::new("Cargo.lock")),
+        "installed Rust reuse requires explicit Cargo inputs and products"
+    );
+    let origin = old.origin.as_ref().context("no recorded toolchain")?;
+    ensure!(
+        origin.toolchain_changes().is_some_and(|t| t.is_empty())
+            && origin.architecture.as_deref() == Some(std::env::consts::ARCH)
+            && origin.sdk_build.is_some()
+            && origin.sdk_build == provenance::sdk_build(),
+        "Rust toolchain, architecture or SDK changed or unavailable"
+    );
+    let dest = a.destination();
+    let raw = old
+        .outputs
+        .keys()
+        .filter(|p| !p.starts_with(&dest))
+        .collect::<Vec<_>>();
+    ensure!(
+        raw.len() == cfg.bins.len() + usize::from(cfg.cdylib.is_some())
+            && raw.iter().all(|p| p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| old.consumers.values().flatten().any(|n| n == name))),
+        "incomplete Cargo dependency evidence"
+    );
+    let mac = &a.macos;
+    for p in inputs.keys().chain(old.inputs.keys()) {
+        if inputs.get(p) == old.inputs.get(p) {
+            continue;
+        }
+        let native = a.swift.contains(p)
+            || (p == Path::new("<swift-host>") && !a.swift.is_empty())
+            || mac
+                .helpers
+                .iter()
+                .any(|h| h.swift.contains(p) || p == Path::new(&h.key()))
+            || a.resources
+                .iter()
+                .chain(&mac.resource_dirs)
+                .any(|d| p.starts_with(d))
+            || mac
+                .catalogs
+                .values()
+                .chain(mac.resource_map.values())
+                .chain(&mac.icon_png)
+                .any(|f| f == p);
+        ensure!(
+            native
+                && !old.consumers.contains_key(p)
+                && !cfg.inputs.iter().any(|dir| p.starts_with(dir)),
+            "input cannot be isolated from Rust: {}",
+            p.display()
+        );
+    }
+    Ok(())
+}
+
 /// Staging only. Never put a signed executable into Cargo's target directory.
 pub fn installed_products(
     cfg: &Recipe,
     old: Option<&Receipt>,
     inputs: &Hashes,
+    mode: Installed,
     attempt: &mut Attempt,
 ) -> Result<cargo::Products> {
     let a = cfg.app.as_ref().context("expected a managed app")?;
     let old = old.context("no installed build receipt")?;
-    ensure!(
-        old.inputs == *inputs,
-        "inputs changed since installation. Run a normal build first"
-    );
+    match mode {
+        Installed::All => ensure!(
+            old.inputs == *inputs,
+            "inputs changed since installation. Run a normal build first"
+        ),
+        Installed::Rust => verify_rust_scope(cfg, a, old, inputs)?,
+    }
     attempt.phase("installed_verification");
     let dest = a.destination();
     verify_at(a, old, &dest)?;
@@ -401,6 +471,8 @@ fn relocated(staged: &Path, dest: &Path) -> Result<Hashes> {
 pub struct Deployment<'a> {
     pub a: &'a Bundle,
     pub products: &'a cargo::Products,
+    pub origin: &'a provenance::Origin,
+    pub outputs: &'a Hashes,
     pub old: Option<&'a Receipt>,
     pub inputs: &'a Hashes,
     pub opts: &'a Options,
@@ -411,6 +483,8 @@ pub fn deploy(
     Deployment {
         a,
         products,
+        origin,
+        outputs,
         old,
         inputs,
         opts,
@@ -454,7 +528,7 @@ pub fn deploy(
         println!("App unchanged: {}", dest.display());
         return Ok(());
     }
-    let staging = tempfile::Builder::new()
+    let mut staging = tempfile::Builder::new()
         .prefix("candidate-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(STATE)?;
@@ -462,7 +536,22 @@ pub fn deploy(
     if existing {
         verify(&dest)?;
     }
-    let mut pending = Vec::new();
+    let context = if opts.stage || opts.adopt || opts.force {
+        None
+    } else {
+        retry::context(origin, &previous, outputs)
+            .map_err(|error| {
+                eprintln!("Publication retry unavailable: {error:#}");
+            })
+            .ok()
+    };
+    let resumed = match context.as_deref() {
+        Some(key) => retry::restore(a, &staged, key).unwrap_or_else(|error| {
+            eprintln!("Candidate cannot be reused ({error:#}). Building a new one.");
+            None
+        }),
+        None => None,
+    };
     let prepare =
         |helper: Option<&native::Helper>, target: &Path, attempt: &mut Attempt| -> Result<()> {
             let key = helper.map_or_else(|| "<swift-host>".into(), native::Helper::key);
@@ -472,7 +561,7 @@ pub fn deploy(
             let checkpoint = checkpoint::Checkpoint::new(&a.name, &key);
             let source = dest.join(target.strip_prefix(&staged)?);
             let prior = old.filter(|r| {
-                (existing || opts.from_installed)
+                (existing || opts.from_installed.is_some())
                     && r.inputs.get(Path::new(&key)) == Some(stamp)
                     && r.executables.contains(&source)
             });
@@ -489,7 +578,7 @@ pub fn deploy(
                     .to_string_lossy()
             );
             ensure!(
-                !opts.from_installed || prior.is_some(),
+                opts.from_installed != Some(Installed::All) || prior.is_some(),
                 "installed Swift component is unproven: {name}"
             );
             if let Some(old) = prior {
@@ -511,29 +600,45 @@ pub fn deploy(
                 current()?;
                 checkpoint.save(&fingerprint, target)?;
             }
-            pending.push(checkpoint);
             attempt.phase("packaging");
             Ok(())
         };
-    attempt.phase("packaging");
-    assemble(
-        a,
-        products,
-        old.filter(|_| opts.from_installed),
-        &staged,
-        attempt,
-        prepare,
-    )?;
+    let (checked, expected) = if let Some(verified) = resumed {
+        attempt.phase("publication_retry");
+        attempt.data.publication_resumed = true;
+        attempt.data.reused += usize::from(!a.swift.is_empty()) + a.macos.helpers.len();
+        ensure!(
+            relocated(&staged, &dest)? == verified.1,
+            "candidate changed during recovery"
+        );
+        println!("Resuming verified candidate for {}", a.name);
+        verified
+    } else {
+        attempt.phase("packaging");
+        assemble(
+            a,
+            products,
+            old.filter(|_| opts.from_installed.is_some()),
+            &staged,
+            attempt,
+            prepare,
+        )?;
+        (std::time::SystemTime::now(), relocated(&staged, &dest)?)
+    };
     attempt.phase("verification");
-    let expected = relocated(&staged, &dest)?;
     current()?;
     if opts.stage {
+        staged::mark(&staged, &expected)?;
         attempt.data.outcome = "staged".into();
         println!(
             "Verified candidate (not deployed): {}",
             staging.keep().join(dest).display()
         );
         return Ok(());
+    }
+    if let Some(key) = &context {
+        retry::remember(a, &staged, key, checked, &expected)?;
+        staging.disable_cleanup(true);
     }
     attempt.phase("coordination");
     let _locks = a.coordination.acquire()?;
@@ -546,6 +651,11 @@ pub fn deploy(
         );
     }
     attempt.phase("publication");
+    current()?;
+    ensure!(
+        relocated(&staged, &dest)? == expected,
+        "candidate changed before publication"
+    );
     recovery::prepare(a, staging.path(), &previous, &expected)?;
     if let Err(err) = publish_app_bundle(&staged, &dest, previous.is_some(), |path| {
         if let Some(prior) = &previous {
@@ -570,15 +680,20 @@ pub fn deploy(
             staging.keep().display()
         )));
     }
+    staging.disable_cleanup(false);
     if opts.adopt {
         println!(
             "Previous app retained: {}",
             staging.keep().join(&dest).display()
         );
     }
+    retry::retire(a);
     attempt.data.outcome = "deployed".into();
-    for checkpoint in pending {
-        checkpoint.retire();
+    if !a.swift.is_empty() {
+        checkpoint::Checkpoint::new(&a.name, "<swift-host>").retire();
+    }
+    for helper in &a.macos.helpers {
+        checkpoint::Checkpoint::new(&a.name, &helper.key()).retire();
     }
     println!("Deployed and verified: {}", dest.display());
     Ok(())

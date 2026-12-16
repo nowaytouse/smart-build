@@ -72,7 +72,11 @@ fn collect(
     if cfg.offline {
         cmd.arg("--offline");
     }
-    if let Some(jobs) = cfg.jobs {
+    #[cfg(target_os = "macos")]
+    let (jobs, _slot) = guard::compiler_jobs(cfg.jobs);
+    #[cfg(not(target_os = "macos"))]
+    let jobs = cfg.jobs;
+    if let Some(jobs) = jobs {
         cmd.arg("--jobs").arg(jobs.to_string());
     }
     if !library {

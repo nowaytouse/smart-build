@@ -8,6 +8,10 @@ pub struct Origin {
     pub git: Option<Worktree>,
     rustc: Option<String>,
     cargo: Option<String>,
+    #[serde(default)]
+    pub sdk_build: Option<String>,
+    #[serde(default)]
+    pub architecture: Option<String>,
     input_digest: String,
 }
 
@@ -82,7 +86,19 @@ impl Worktree {
 }
 
 fn version(tool: &str) -> Option<String> {
-    let out = Command::new(tool).arg("--version").output().ok()?;
+    version_output(tool, "--version")
+}
+
+pub fn sdk_build() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        version_output("/usr/bin/xcrun", "--show-sdk-build-version")
+    } else {
+        None
+    }
+}
+
+fn version_output(tool: &str, arg: &str) -> Option<String> {
+    let out = Command::new(tool).arg(arg).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -104,6 +120,11 @@ impl Origin {
         Some(changed)
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn supports_retry(&self, has_cargo: bool) -> bool {
+        self.sdk_build.is_some() && (!has_cargo || (self.rustc.is_some() && self.cargo.is_some()))
+    }
+
     pub fn capture(cfg: &Recipe, inputs: &Hashes, config: &Path) -> Result<Self> {
         let rust = cfg.cargo_bins() || cfg.cdylib.is_some();
         let git = Worktree::read(inputs, config);
@@ -112,6 +133,8 @@ impl Origin {
         }
         Ok(Self {
             builder: env!("CARGO_PKG_VERSION").into(),
+            sdk_build: sdk_build(),
+            architecture: Some(std::env::consts::ARCH.into()),
             builder_revision: env!("SMART_BUILD_REVISION").into(),
             git,
             rustc: if rust { version("rustc") } else { None },
