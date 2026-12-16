@@ -11,14 +11,22 @@ Use a recent Rust toolchain and Xcode command line tools for macOS apps.
 From a checkout of Smart Build, install the CLI once. Run it at your project root.
 
 ```sh
-cargo install --locked --path .
+cargo install --path .
 smart-build --plan
 smart-build
 smart-build --check
 ```
 
-For a team, commit the tested 40-character Git revision in `SmartBuild.lock`.
-Install once per revision. Use the same command on clean CI runners.
+Local projects need no builder lock. To use the latest compatible CLI and its
+compatible dependencies, install with `cargo install --git https://github.com/nowaytouse/smart-build.git smart-build`.
+Set `minimum_smart_build = "0.6.0"` at the top of `SmartBuild.toml` to require
+that stable version or newer. The three version numbers are compared numerically.
+Remove any previous builder pin and its entry in `inputs` when switching to a
+minimum. Keep the ordinary Cargo.lock for the application. Updating project
+dependencies remains a separate, explicit Cargo operation.
+
+For privileged releases that need an exact builder, opt in by committing the
+tested 40-character Git revision in `SmartBuild.lock`. Install it in CI with
 
 ```sh
 cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$(cat SmartBuild.lock)" smart-build
@@ -47,7 +55,9 @@ Cargo.lock first. Cargo controls compilation and dependency freshness.
 | `smart-build --check --installed <path>` | Check a specific copy of a managed app, such as the one in Applications. Also works with `--status` or `--verify`. |
 | `smart-build` | Build, then write a local receipt only after success. |
 | `smart-build --verify` | Check recorded binaries or the managed app on disk. No claim about source freshness or a running process. |
-| `smart-build --check` | Compare declared input hashes and recorded outputs, including the app when configured. Requires a receipt. |
+| `smart-build --check` | Check declared inputs and delivery. Missing packaging products are reported separately for managed apps. |
+| `smart-build --events <new.jsonl>` | Write phase, component, heartbeat and completion events to a new file relative to the caller. |
+| `smart-build -j 3` | Limit Cargo, SwiftPM and swiftc workers for this build, overriding the recipe's job count. |
 | `smart-build --stage` | Build and test a private candidate. Keep it for inspection without updating the installed app or its receipt. |
 | `smart-build --adopt` | One-time migration of a signed same-ID, same-executable app with no receipt. Retain the old app at the printed backup path. |
 | `smart-build --force` | Reassemble a managed app, retaining Cargo's cache. |
@@ -73,6 +83,14 @@ quits or replaces an app. A process seen at that path may still have older
 code in memory. A staged candidate or a later failed attempt cannot certify
 an installation.
 
+Removing Cargo's target directory does not invalidate a signed, matching app.
+For a managed app, `artifacts` reports the number of verified and missing
+packaging files and each problem by component. The original target directory
+is never recreated by inspection. A changed or unreadable intermediate fails a
+project-wide check. An explicit `--check --installed` checks only the declared
+inputs and that exact app, reporting intermediate problems separately.
+Cargo-only and SwiftPM builds still require their recorded final products.
+
 For automation, `--plan`, `--status` and `--check` accept `--json`. Read the
 single schema 1 object on stdout. Human diagnostics on stderr can include
 local paths. Use `--check` as a gate. It exits successfully only for
@@ -88,6 +106,24 @@ Its counts cover selected Cargo products and individual Swift executables.
 Phase timings measure elapsed milliseconds inside the build attempt.
 An interruption can leave `unfinished`. Only the successful receipt can
 establish the delivered version.
+
+## Understand a rebuild
+
+`--status` separates current Git changes from the saved build origin. The
+receipt records the builder version and revision, declared input digest,
+available Cargo and rustc versions, and Git state including a changed Cargo.lock.
+Older receipts have no recorded origin. Worktree counts cover changed inputs
+and unrelated tracked changes. A matching Git revision alone cannot establish
+an identical build. `--plan` shows affected products when previously recorded
+Cargo dependency lists link them to changed inputs. Missing evidence leaves
+the rebuild decision with Cargo.
+
+A long build reports elapsed and quiet time every 15 seconds without a new
+event. It never stops a compiler purely for being quiet. For automation, use
+`--events build.jsonl` and follow the file as it grows. A Cargo freshness
+event precedes independent verification. Check the final event and exit code.
+The local attempt record also keeps the most recent 30 successful build
+timings and component counts, excluding staging and unchanged apps.
 
 ## When Cargo reports a cache hit
 

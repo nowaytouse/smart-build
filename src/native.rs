@@ -316,9 +316,19 @@ impl Mac {
         Ok(cmd)
     }
 
-    pub fn compile(&self, host: &Path, sources: &[PathBuf], helper: Option<&Helper>) -> Result<()> {
+    pub fn compile(
+        &self,
+        host: &Path,
+        sources: &[PathBuf],
+        helper: Option<&Helper>,
+        jobs: Option<std::num::NonZeroUsize>,
+    ) -> Result<()> {
         println!("Compiling Swift: {}", host.display());
-        run(self.swift_command(sources, helper)?.arg("-o").arg(host))
+        let mut command = self.swift_command(sources, helper)?;
+        if let Some(jobs) = jobs {
+            command.arg("-j").arg(jobs.to_string());
+        }
+        run(command.arg("-o").arg(host))
     }
 
     fn stamp(&self, path: &Path) -> Result<()> {

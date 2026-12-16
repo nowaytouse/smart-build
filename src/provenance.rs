@@ -1,0 +1,111 @@
+//! Observations describe the build, never authorize skipping a compiler.
+use super::*;
+
+#[derive(Serialize, Deserialize)]
+pub struct Origin {
+    builder: String,
+    builder_revision: String,
+    pub git: Option<Worktree>,
+    rustc: Option<String>,
+    cargo: Option<String>,
+    input_digest: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Worktree {
+    head: String,
+    changed_inputs: usize,
+    other_tracked_changes: usize,
+    cargo_lock_modified: bool,
+}
+
+impl Worktree {
+    pub fn read(inputs: &Hashes, config: &Path) -> Option<Self> {
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("--no-optional-locks")
+                .args(args)
+                .output()
+                .ok()?;
+            out.status.success().then_some(out.stdout)
+        };
+        let info =
+            String::from_utf8(git(&["rev-parse", "--show-prefix", "--verify", "HEAD"])?).ok()?;
+        let (prefix, head) = info.split_once('\n')?;
+        let bytes = git(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=normal",
+            "--",
+            ".",
+        ])?;
+        let mut state = Self {
+            head: head.trim().into(),
+            changed_inputs: 0,
+            other_tracked_changes: 0,
+            cargo_lock_modified: false,
+        };
+        let root = std::env::current_dir().ok()?;
+        for row in bytes.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let name = std::str::from_utf8(row.get(3..)?)
+                .ok()?
+                .strip_prefix(prefix)?;
+            let path = Path::new(name);
+            let affects = inputs.contains_key(path)
+                || config == root.join(path)
+                || (name.ends_with('/') && inputs.keys().any(|key| key.starts_with(path)));
+            if affects {
+                state.changed_inputs += 1;
+                state.cargo_lock_modified |= path == Path::new("Cargo.lock");
+            } else if !row.starts_with(b"?? ") {
+                state.other_tracked_changes += 1;
+            }
+        }
+        Some(state)
+    }
+
+    pub fn describe(&self, label: &str) {
+        println!(
+            "{label} {}: {} uncommitted inputs, {} other tracked changes{}",
+            self.head,
+            self.changed_inputs,
+            self.other_tracked_changes,
+            if self.cargo_lock_modified {
+                ", Cargo.lock modified"
+            } else {
+                ""
+            }
+        );
+    }
+}
+
+impl Origin {
+    pub fn capture(cfg: &Recipe, inputs: &Hashes, config: &Path) -> Result<Self> {
+        let version = |tool: &str| -> Option<String> {
+            if !cfg.cargo_bins() && cfg.cdylib.is_none() {
+                return None;
+            }
+            let out = Command::new(tool).arg("--version").output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            Some(std::str::from_utf8(&out.stdout).ok()?.trim().to_owned())
+        };
+        let git = Worktree::read(inputs, config);
+        if let Some(state) = &git {
+            state.describe("Build source");
+        }
+        Ok(Self {
+            builder: env!("CARGO_PKG_VERSION").into(),
+            builder_revision: env!("SMART_BUILD_REVISION").into(),
+            git,
+            rustc: version("rustc"),
+            cargo: version("cargo"),
+            input_digest: blake3::hash(&serde_json::to_vec(inputs)?)
+                .to_hex()
+                .to_string(),
+        })
+    }
+}

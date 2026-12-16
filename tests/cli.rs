@@ -117,6 +117,8 @@ fn read_only_reports_keep_attempts_separate_and_respect_writer_lock() {
     assert_eq!(failed["status"], "inputs_changed");
     assert_eq!(failed["last_attempt"]["outcome"], "failed");
     assert_eq!(failed["last_attempt"]["phase"], "cargo");
+    assert_eq!(failed["recent_builds"].as_array().unwrap().len(), 2);
+    assert_eq!(failed["recent_builds"][0]["reused"], 1);
     assert_eq!(failed["input_changes"]["rust"], 1);
     assert_eq!(failed["artifacts_verified"], true);
     cli(root, &["--verify"], true);
@@ -253,6 +255,12 @@ fn changing_one_bin_keeps_the_other_bin_reusable() {
     fs::write(&helper, "fn main() {}").unwrap();
     cli(root, &[], true);
     fs::write(&helper, "fn main(){println!(\"changed\");}").unwrap();
+    let plan = report(root, &["--plan"], true);
+    let helper = format!("helper{}", std::env::consts::EXE_SUFFIX);
+    assert_eq!(
+        plan["changed_dependencies_by_product"],
+        serde_json::json!({helper:1})
+    );
     cli(root, &[], true);
     let status = report(root, &["--check"], true);
     assert_eq!(status["last_attempt"]["input_changes"]["rust"], 1);
@@ -312,6 +320,140 @@ fn recipe_rejects_invalid_paths_and_unknown_options() {
         fs::write(&path, text).unwrap();
         cli(tmp.path(), &["--plan"], false);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn installed_delivery_survives_evicted_build_products() {
+    let tmp = project();
+    let root = tmp.path();
+    fs::write(
+        root.join("SmartBuild.toml"),
+        "bins=['Sample','worker']\n[app]\nname='Sample'\nidentifier='org.example.Sample'",
+    )
+    .unwrap();
+    fs::create_dir(root.join("src/bin")).unwrap();
+    fs::write(root.join("src/bin/Sample.rs"), "fn main() {}").unwrap();
+    cli(root, &[], true);
+    let check = ["--check", "--installed", "Sample.app"];
+    let binary = root.join("target/release/worker");
+    fs::write(&binary, "bad").unwrap();
+    assert_eq!(report(root, &check, true)["artifacts"]["state"], "invalid");
+    assert_eq!(
+        report(root, &["--check"], false)["status"],
+        "artifact_mismatch"
+    );
+    fs::remove_file(&binary).unwrap();
+    let partial = report(root, &check, true);
+    assert_eq!(partial["artifacts"]["state"], "partial");
+    assert_eq!(partial["artifacts"]["issues"][0]["component"], "worker");
+    fs::remove_dir_all(root.join("target")).unwrap();
+    for args in [&check[..], &["--status"], &["--plan"], &["--check"]] {
+        let j = report(root, args, true);
+        assert_eq!(j["status"], "verified");
+        assert_eq!(j["artifacts"]["missing"], 2);
+        assert_eq!(j["artifacts"]["state"], "missing");
+        assert_eq!(j["artifacts_verified"], false);
+        assert_eq!(j["bundle_verified"], true);
+        assert!(j["bundle_files_verified"].as_u64().unwrap() > 1);
+    }
+    assert!(!root.join("target").exists());
+    fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+    assert_eq!(report(root, &check, false)["status"], "inputs_changed");
+    fs::remove_file(root.join("Sample.app/Contents/MacOS/worker")).unwrap();
+    assert_eq!(report(root, &check, false)["status"], "delivery_mismatch");
+    assert_eq!(
+        report(root, &check, false)["bundle_issue"]["reason"],
+        "missing"
+    );
+    assert!(cli(root, &check, false).contains("worker"));
+}
+
+#[test]
+fn build_events_are_jsonl_and_cannot_overwrite_a_prior_log() {
+    let tmp = project();
+    let root = tmp.path();
+    let args = ["--events", "build.jsonl", "-j", "2"];
+    cli(root, &args, true);
+    let log = root.join("build.jsonl");
+    let text = fs::read_to_string(&log).unwrap();
+    let rows = text
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        rows.iter().any(|x| x["phase"] == "cargo"
+            && x["event"] == "cargo_built"
+            && x["detail"] == "worker")
+    );
+    assert_eq!(rows.last().unwrap()["detail"], "verified");
+    assert!(!text.contains("smart build "));
+    cli(root, &args, false);
+    assert_eq!(fs::read_to_string(log).unwrap(), text);
+    cli(root, &["--events", "other.jsonl", "--status"], false);
+    assert!(!root.join("other.jsonl").exists());
+}
+
+#[test]
+fn worktree_status_distinguishes_dirty_build_inputs_from_later_edits() {
+    let tmp = project();
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .env("GIT_CONFIG_GLOBAL", root.join("empty.config"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid"
+                ])
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    git(&["init", "-q"]);
+    fs::write(root.join("notes.md"), "notes").unwrap();
+    git(&["add", "Cargo.toml", "Cargo.lock", "src", "notes.md"]);
+    git(&["commit", "-qm", "fixture"]);
+    let lock = root.join("Cargo.lock");
+    let content = fs::read_to_string(&lock).unwrap();
+    fs::write(&lock, format!("{content}\n# test\n")).unwrap();
+    fs::write(root.join("notes.md"), "unrelated").unwrap();
+    cli(root, &[], true);
+    let built = report(root, &["--check"], true);
+    assert_eq!(built["built_from"]["git"]["changed_inputs"], 1);
+    assert_eq!(built["built_from"]["git"]["other_tracked_changes"], 1);
+    assert_eq!(built["built_from"]["git"]["cargo_lock_modified"], true);
+    fs::write(&lock, content).unwrap();
+    let changed = report(root, &["--check"], false);
+    assert_eq!(changed["worktree"]["cargo_lock_modified"], false);
+    assert_eq!(changed["built_from"], built["built_from"]);
+}
+
+#[test]
+fn builder_minimum_allows_compatible_releases_without_a_git_pin() {
+    let tmp = project();
+    let root = tmp.path();
+    let cfg = root.join("SmartBuild.toml");
+    for invalid in ["999.0.0", "1", "0.5.0-rc1", "0.05.0", "+0.1.2"] {
+        fs::write(&cfg, format!("minimum_smart_build='{invalid}'")).unwrap();
+        assert_eq!(
+            report(root, &["--plan"], false)["reason"],
+            "builder_version"
+        );
+        assert!(!root.join(".smart-build").exists());
+    }
+    fs::write(&cfg, "minimum_smart_build='0.5.0'").unwrap();
+    cli(root, &[], true);
+    assert!(!root.join("SmartBuild.lock").exists());
+    let check = report(root, &["--check"], true);
+    assert_eq!(check["builder_policy"]["minimum"], "0.5.0");
+    assert_eq!(check["builder_policy"]["pinned"], false);
 }
 
 #[cfg(target_os = "macos")]

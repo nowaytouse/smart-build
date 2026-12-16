@@ -16,6 +16,9 @@ mod cargo;
 #[cfg(target_os = "macos")]
 mod guard;
 mod image;
+mod inspection;
+mod progress;
+mod provenance;
 mod report;
 use report::{Attempt, Blocked};
 #[cfg(target_os = "macos")]
@@ -36,6 +39,12 @@ struct Options {
     /// Explicit trusted recipe, relative to the caller
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Write live phase, component and heartbeat events to a new JSONL file
+    #[arg(long, conflicts_with_all=["inspection","verify","verify_binary"],value_name="NEW_JSONL")]
+    events: Option<PathBuf>,
+    /// Limit Cargo, SwiftPM and swiftc workers for this invocation
+    #[arg(short='j',long,conflicts_with_all=["verify","verify_binary"])]
+    jobs: Option<std::num::NonZeroUsize>,
     /// Target triple for a Cargo-only build, with an independent receipt per target
     #[arg(long)]
     target: Option<String>,
@@ -77,6 +86,7 @@ struct Options {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Recipe {
+    minimum_smart_build: Option<String>,
     bins: Vec<String>,
     packages: Vec<String>,
     features: Vec<String>,
@@ -145,12 +155,17 @@ struct External {
 }
 
 type Hashes = BTreeMap<PathBuf, String>;
+type Consumers = BTreeMap<PathBuf, Vec<String>>;
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     #[serde(default)]
     executables: Vec<PathBuf>,
     inputs: Hashes,
     outputs: Hashes,
+    #[serde(default)]
+    origin: Option<provenance::Origin>,
+    #[serde(default)]
+    consumers: Consumers,
 }
 
 fn component(name: &str) -> Result<()> {
@@ -177,7 +192,9 @@ fn relative(path: &Path) -> Result<()> {
 }
 
 fn check_executable(path: &Path) -> Result<()> {
-    let meta = path.symlink_metadata()?;
+    let meta = path
+        .symlink_metadata()
+        .with_context(|| format!("inspect executable {}", path.display()))?;
     ensure!(
         meta.is_file() && meta.len() > 0,
         "invalid executable: {}",
@@ -224,6 +241,31 @@ fn snapshot(paths: impl IntoIterator<Item = PathBuf>) -> Result<Hashes> {
         }
     }
     Ok(result)
+}
+
+fn check_minimum(minimum: &str) -> Result<()> {
+    fn stable(version: &str) -> Result<[u64; 3]> {
+        let mut parts = version.split('.');
+        let mut result = [0; 3];
+        for number in &mut result {
+            *number = parts
+                .next()
+                .context("expected major.minor.patch")?
+                .parse()?;
+        }
+        let [major, minor, patch] = result;
+        ensure!(
+            format!("{major}.{minor}.{patch}") == version,
+            "expected a stable major.minor.patch version"
+        );
+        Ok(result)
+    }
+    let running = env!("CARGO_PKG_VERSION");
+    ensure!(
+        stable(running)? >= stable(minimum)?,
+        "Smart Build {minimum} or newer required, running {running}. Update the CLI before building"
+    );
+    Ok(())
 }
 
 fn project_pin() -> Result<Option<String>> {
@@ -343,16 +385,11 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
 
 fn verify_outputs(old: &Receipt, cfg: &Recipe, opts: &Options) -> Result<()> {
     ensure!(!old.outputs.is_empty(), "empty output receipt");
-    // A managed bundle has its own complete inventory and may be checked at a different location.
-    let bundle = cfg.app.as_ref().map(Bundle::destination);
-    let outside = |p: &Path| bundle.as_ref().is_none_or(|root| !p.starts_with(root));
     for path in &old.executables {
-        if outside(path) {
-            check_executable(path)?;
-        }
+        check_executable(path)?;
     }
-    compare_files(old.outputs.iter().filter(|(path, _)| outside(path)))?;
-    if cfg.app.is_none() && cfg.external.is_none() && cfg.swift_package.is_none() {
+    compare_files(&old.outputs)?;
+    if cfg.external.is_none() && cfg.swift_package.is_none() {
         let target = image::cargo_target(opts.target.as_deref())?;
         for path in old.outputs.keys() {
             image::verify(path, &target, false)?;
@@ -404,7 +441,7 @@ fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
     let mut opts = Options::parse();
     let run = (|| -> Result<bool> {
-        if let Some(path) = &mut opts.installed {
+        for path in opts.installed.iter_mut().chain(opts.events.iter_mut()) {
             *path = std::path::absolute(&*path)?;
         }
         execute(&opts)
@@ -445,7 +482,7 @@ fn execute(opts: &Options) -> Result<bool> {
         println!("Native image verified for {target}: {}", path.display());
         return Ok(true);
     }
-    let (cfg, recipe_hash): (Recipe, _) = if config.try_exists()? {
+    let (mut cfg, recipe_hash): (Recipe, _) = if config.try_exists()? {
         let bytes = fs::read_to_string(&config)?;
         (
             toml::from_str(&bytes).context(Blocked("recipe"))?,
@@ -454,6 +491,10 @@ fn execute(opts: &Options) -> Result<bool> {
     } else {
         (Recipe::default(), None)
     };
+    cfg.jobs = opts.jobs.or(cfg.jobs);
+    if let Some(minimum) = &cfg.minimum_smart_build {
+        check_minimum(minimum).context(Blocked("builder_version"))?;
+    }
     validate_recipe(&cfg, opts).context(Blocked("recipe"))?;
     let state = Path::new(STATE);
     if state.try_exists()? {
@@ -496,9 +537,11 @@ fn execute(opts: &Options) -> Result<bool> {
         opts.plan || (cfg.app.is_none() && cfg.external.is_none()),
         "app operations require macOS"
     );
-    if previous
-        .as_ref()
-        .is_some_and(|r| r.inputs.contains_key(Path::new("<builder>")))
+    // An explicit version floor can replace an earlier pin without discarding its receipt.
+    if cfg.minimum_smart_build.is_none()
+        && previous
+            .as_ref()
+            .is_some_and(|r| r.inputs.contains_key(Path::new("<builder>")))
     {
         pin.as_ref()
             .context("SmartBuild.lock removed since the last pinned build")
@@ -551,81 +594,102 @@ fn execute(opts: &Options) -> Result<bool> {
         "recipe changed during planning"
     );
     if read_only {
-        return report::inspect(&cfg, opts, &receipt, previous.as_ref(), &before);
+        return report::inspect(&cfg, opts, &receipt, previous.as_ref(), &before, &config);
     }
+    let origin = provenance::Origin::capture(&cfg, &before, &config)?;
     let changes = report::changes(previous.as_ref(), &before, true);
-    Attempt::run(&receipt, changes, |attempt| {
-        let mut outputs = Hashes::new();
-        if let Some(package) = &cfg.swift_package {
-            attempt.phase("swiftpm");
-            outputs = package.build(cfg.jobs)?;
-        } else if let Some(e) = &cfg.external {
-            ensure!(
-                opts.config.is_some(),
-                "explicit --config required to run a trusted external builder"
-            );
-            attempt.phase("external");
-            #[cfg(not(target_os = "macos"))]
-            anyhow::bail!("{} requires macOS", e.bundle.display());
+    progress::monitor(opts.events.as_deref(), |events| {
+        Attempt::run(&receipt, changes, events, |attempt| {
+            let mut outputs = Hashes::new();
+            let mut consumers = Consumers::new();
             #[cfg(target_os = "macos")]
+            if let Some(app) = &cfg.app
+                && !opts.stage
+                && app.destination().try_exists()?
             {
-                let mut cmd = Command::new(&e.command[0]);
-                cmd.args(&e.command[1..]);
-
-                ensure!(cmd.status()?.success(), "project builder failed");
-                app::audit(e)?;
-                outputs.extend(snapshot([e.bundle.clone()])?);
+                // Fail fast when a production task already owns the app. Publication reacquires the locks.
+                attempt.phase("coordination");
+                drop(
+                    app.coordination
+                        .acquire()
+                        .context(Blocked("app_coordination"))?,
+                );
             }
-        } else {
-            attempt.phase("cargo");
-            let artifacts = cargo::build(
-                &cfg,
-                opts,
-                previous.as_ref(),
-                &before,
-                &mut outputs,
-                attempt,
-            )?;
-            attempt.phase("verification");
-            if !artifacts.bins.is_empty() {
-                println!("Cargo executables: {}", artifacts.bins.len());
-            }
-            if let Some(a) = &cfg.app {
+            if let Some(package) = &cfg.swift_package {
+                attempt.phase("swiftpm");
+                outputs = package.build(cfg.jobs)?;
+            } else if let Some(e) = &cfg.external {
+                ensure!(
+                    opts.config.is_some(),
+                    "explicit --config required to run a trusted external builder"
+                );
+                attempt.phase("external");
                 #[cfg(not(target_os = "macos"))]
-                anyhow::bail!("{} requires macOS", a.name);
+                anyhow::bail!("{} requires macOS", e.bundle.display());
                 #[cfg(target_os = "macos")]
                 {
-                    let current = || {
-                        ensure!(
-                            inputs(&cfg, &config)? == before,
-                            "inputs changed during build"
+                    let mut cmd = Command::new(&e.command[0]);
+                    cmd.args(&e.command[1..]);
+
+                    ensure!(cmd.status()?.success(), "project builder failed");
+                    app::audit(e)?;
+                    outputs.extend(snapshot([e.bundle.clone()])?);
+                }
+            } else {
+                if cfg.cargo_bins() || cfg.cdylib.is_some() {
+                    attempt.phase("cargo");
+                }
+                let artifacts = cargo::build(
+                    &cfg,
+                    opts,
+                    previous.as_ref(),
+                    &before,
+                    &mut outputs,
+                    &mut consumers,
+                    attempt,
+                )?;
+                attempt.phase("verification");
+                if !artifacts.bins.is_empty() {
+                    println!("Cargo executables: {}", artifacts.bins.len());
+                }
+                if let Some(a) = &cfg.app {
+                    #[cfg(not(target_os = "macos"))]
+                    anyhow::bail!("{} requires macOS", a.name);
+                    #[cfg(target_os = "macos")]
+                    {
+                        let current = || {
+                            ensure!(
+                                inputs(&cfg, &config)? == before,
+                                "inputs changed during build"
+                            );
+                            compare_files(&outputs)
+                        };
+                        return app::deploy(
+                            app::Deployment {
+                                a,
+                                products: &artifacts,
+                                old: previous.as_ref(),
+                                inputs: &before,
+                                opts,
+                                jobs: cfg.jobs,
+                            },
+                            attempt,
+                            current,
+                            |bundle_files| {
+                                let mut all = outputs.clone();
+                                all.extend(bundle_files);
+                                save(&receipt, &before, &all, &origin, &consumers)
+                            },
                         );
-                        compare_files(&outputs)
-                    };
-                    return app::deploy(
-                        app::Deployment {
-                            a,
-                            products: &artifacts,
-                            old: previous.as_ref(),
-                            inputs: &before,
-                            opts,
-                        },
-                        attempt,
-                        current,
-                        |bundle_files| {
-                            let mut all = outputs.clone();
-                            all.extend(bundle_files);
-                            save(&receipt, &before, &all)
-                        },
-                    );
+                    }
                 }
             }
-        }
-        ensure!(
-            inputs(&cfg, &config)? == before,
-            "inputs changed during build; receipt not updated"
-        );
-        save(&receipt, &before, &outputs)
+            ensure!(
+                inputs(&cfg, &config)? == before,
+                "inputs changed during build; receipt not updated"
+            );
+            save(&receipt, &before, &outputs, &origin, &consumers)
+        })
     })?;
     Ok(true)
 }
@@ -750,7 +814,13 @@ fn validate_recipe(cfg: &Recipe, opts: &Options) -> Result<()> {
     Ok(())
 }
 
-fn save(receipt: &Path, inputs: &Hashes, outputs: &Hashes) -> Result<()> {
+fn save(
+    receipt: &Path,
+    inputs: &Hashes,
+    outputs: &Hashes,
+    origin: &provenance::Origin,
+    consumers: &Consumers,
+) -> Result<()> {
     ensure!(!outputs.is_empty(), "no build outputs");
     #[cfg(unix)]
     let mut executables = Vec::<&Path>::new();
@@ -765,7 +835,7 @@ fn save(receipt: &Path, inputs: &Hashes, outputs: &Hashes) -> Result<()> {
     let executables: Vec<&Path> = Vec::new();
     persist(
         receipt,
-        &serde_json::json!({"inputs":inputs,"outputs":outputs,"executables":executables}),
+        &serde_json::json!({"inputs":inputs,"outputs":outputs,"executables":executables,"origin":origin,"consumers":consumers}),
     )?;
     println!("Build verified. Receipt: {}", receipt.display());
     Ok(())

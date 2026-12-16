@@ -74,10 +74,25 @@ pub fn verify_at(a: &Bundle, old: &Receipt, path: &Path) -> Result<Option<String
         "invalid managed app directory"
     );
     let expected = recorded_files(&root, old);
-    ensure!(
-        !expected.is_empty() && relocated(path, &root)? == expected,
-        "installed app differs from its receipt"
-    );
+    ensure!(!expected.is_empty(), "no installed files in receipt");
+    let actual = relocated(path, &root)?;
+    for (file, hash) in &expected {
+        let reason = match actual.get(file) {
+            None => "missing",
+            Some(value) if value != hash => "changed",
+            _ => continue,
+        };
+        anyhow::bail!(inspection::Issue {
+            component: file.display().to_string(),
+            reason
+        });
+    }
+    if let Some(extra) = actual.keys().find(|file| !expected.contains_key(*file)) {
+        anyhow::bail!(inspection::Issue {
+            component: extra.display().to_string(),
+            reason: "unexpected"
+        });
+    }
     verify_executables(path, a, old)?;
     verify(path)?;
     let info = native::plist(&path.join("Contents/Info.plist"))?;
@@ -317,6 +332,7 @@ pub struct Deployment<'a> {
     pub old: Option<&'a Receipt>,
     pub inputs: &'a Hashes,
     pub opts: &'a Options,
+    pub jobs: Option<std::num::NonZeroUsize>,
 }
 
 pub fn deploy(
@@ -326,6 +342,7 @@ pub fn deploy(
         old,
         inputs,
         opts,
+        jobs,
     }: Deployment<'_>,
     attempt: &mut Attempt,
     current: impl Fn() -> Result<()>,
@@ -359,8 +376,7 @@ pub fn deploy(
                 })
         })
     {
-        verify_executables(&dest, a, old.context("missing prior receipt")?)?;
-        verify(&dest)?;
+        verify_at(a, old.context("missing prior receipt")?, &dest)?;
         current()?;
         attempt.data.outcome = "unchanged".into();
         println!("App unchanged: {}", dest.display());
@@ -406,15 +422,18 @@ pub fn deploy(
                     old.outputs.get(&source) == Some(&hash_file(target)?),
                     "Swift executable changed during reuse"
                 );
+                let _ = attempt.events.send(("swift_reused", name.into()));
                 println!("cached: Swift {name}");
                 attempt.data.reused += 1;
             } else if !opts.force && checkpoint.restore(&fingerprint, target)? {
+                let _ = attempt.events.send(("swift_resumed", name.into()));
                 println!("resumed: Swift {name}");
                 attempt.data.reused += 1;
             } else {
                 attempt.phase("swift");
+                let _ = attempt.events.send(("swift_start", name.into()));
                 a.macos
-                    .compile(target, helper.map_or(&a.swift, |h| &h.swift), helper)?;
+                    .compile(target, helper.map_or(&a.swift, |h| &h.swift), helper, jobs)?;
                 attempt.data.built += 1;
                 attempt.phase("verification");
                 current()?;
@@ -440,6 +459,7 @@ pub fn deploy(
     attempt.phase("coordination");
     let _locks = a.coordination.acquire()?;
     if let Some(prior) = &previous {
+        attempt.phase("waiting_for_app");
         guard::idle(&dest, a)?;
         ensure!(
             snapshot([dest.clone()])? == *prior,

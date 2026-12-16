@@ -21,15 +21,51 @@ pub struct Summary {
     pub self_test_passed: Option<bool>,
     pub phase_ms: BTreeMap<String, u64>,
     pub input_changes: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    samples: Vec<Sample>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Sample {
+    elapsed_ms: u64,
+    cargo_ms: u64,
+    built: usize,
+    reused: usize,
+}
+
+impl Summary {
+    fn load(file: &Path) -> Option<Self> {
+        serde_json::from_slice(&fs::read(file).ok()?).ok()
+    }
+
+    fn record(&mut self) {
+        if !matches!(self.outcome.as_str(), "verified" | "deployed") {
+            return;
+        }
+        self.samples.truncate(29);
+        self.samples.insert(
+            0,
+            Sample {
+                elapsed_ms: self.phase_ms.values().sum(),
+                cargo_ms: self.phase_ms.get("cargo").copied().unwrap_or_default(),
+                built: self.built,
+                reused: self.reused,
+            },
+        );
+    }
 }
 
 pub struct Attempt {
     pub data: Summary,
     since: Instant,
+    pub events: progress::Events,
 }
 
 impl Attempt {
     pub fn phase(&mut self, next: &str) {
+        if next != self.data.phase {
+            let _ = self.events.send(("phase", next.to_owned()));
+        }
         let now = Instant::now();
         let old = std::mem::replace(&mut self.data.phase, next.to_owned());
         *self.data.phase_ms.entry(old).or_default() +=
@@ -40,11 +76,15 @@ impl Attempt {
     pub fn run(
         receipt: &Path,
         input_changes: BTreeMap<String, usize>,
+        events: progress::Events,
         build: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let file = receipt.with_extension("last.json");
+        let _ = events.send(("phase", "build".into()));
         let mut attempt = Self {
+            events,
             data: Summary {
+                samples: Summary::load(&file).map(|s| s.samples).unwrap_or_default(),
                 input_changes,
                 outcome: "unfinished".into(),
                 phase: "build".into(),
@@ -63,6 +103,8 @@ impl Attempt {
         } else if data.outcome == "unfinished" {
             data.outcome = "verified".into();
         }
+        data.record();
+        let _ = attempt.events.send(("finish", data.outcome.clone()));
         // Never report a verified publication as failed just because diagnostics failed.
         if let Err(e) = persist(&file, data) {
             eprintln!("Warning: could not finalize build diagnostics: {e}");
@@ -180,9 +222,27 @@ pub fn inspect(
     receipt: &Path,
     old: Option<&Receipt>,
     inputs: &Hashes,
+    config: &Path,
 ) -> Result<bool> {
+    let worktree = provenance::Worktree::read(inputs, config);
+    let origin = old.and_then(|r| r.origin.as_ref());
     let changes = changes(old, inputs, !opts.json);
-    let raw = old.map(|r| verify_outputs(r, cfg, opts));
+    let mut affected = BTreeMap::<&str, usize>::new();
+    if let Some(r) = old {
+        for (path, products) in &r.consumers {
+            if inputs.get(path) != r.inputs.get(path) {
+                for name in products {
+                    *affected.entry(name).or_default() += 1;
+                }
+            }
+        }
+    }
+    let products = old
+        .zip(cfg.app.as_ref())
+        .map(|(r, a)| inspection::Products::inspect(r, a));
+    let raw = old
+        .filter(|_| cfg.app.is_none())
+        .map(|r| verify_outputs(r, cfg, opts));
     let source_revision = inputs.get(Path::new("<revision>"));
     let backend = if cfg.swift_package.is_some() {
         "swiftpm"
@@ -198,16 +258,24 @@ pub fn inspect(
         "no_receipt"
     } else if matches!(&bundle, Some(Err(_))) {
         "delivery_mismatch"
-    } else if matches!(&raw, Some(Err(_))) {
+    } else if matches!(&raw, Some(Err(_)))
+        || (opts.installed.is_none() && products.as_ref().is_some_and(|p| p.state == "invalid"))
+    {
         "artifact_mismatch"
     } else if !changes.is_empty() {
         "inputs_changed"
     } else {
         "verified"
     };
-    let last = fs::read(receipt.with_extension("last.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Summary>(&b).ok());
+    let bundle_files = products
+        .as_ref()
+        .filter(|_| matches!(bundle, Some(Ok(_))))
+        .map(|p| p.bundle_files);
+    let mut last = Summary::load(&receipt.with_extension("last.json"));
+    let samples = last
+        .as_mut()
+        .map(|s| std::mem::take(&mut s.samples))
+        .unwrap_or_default();
     let installed = bundle
         .as_ref()
         .and_then(|r| r.as_ref().ok())
@@ -217,6 +285,8 @@ pub fn inspect(
             "{}",
             serde_json::json!({
                 "schema": 1, "status": state, "backend":backend, "builder":env!("SMART_BUILD_REVISION"),
+                "builder_version": env!("CARGO_PKG_VERSION"),
+                "builder_policy": {"minimum":cfg.minimum_smart_build,"pinned":inputs.contains_key(Path::new("<builder>"))},
                 "target": if backend=="cargo" { Some(image::cargo_target(opts.target.as_deref())?) }
                     else if cfg.external.is_some() {None} else {Some(image::HOST.into())},
                 "inspection": if opts.installed.is_some() {"selected_copy"} else {"project"},
@@ -227,20 +297,53 @@ pub fn inspect(
                     "self_test_configured":cfg.app.as_ref().is_some_and(|a| !a.self_test.is_empty()),
                     "jobs": cfg.jobs
                 })),
-                "inputs_match": old.map(|_| changes.is_empty()),
+                "inputs_match": old.map(|_| changes.is_empty()), "worktree":worktree, "built_from":origin,
                 "profile": if opts.debug {"dev"} else {"release"},
                 "input_changes": changes, "source_revision": source_revision,
-                "artifacts_verified": raw.as_ref().map(Result::is_ok),
+                "changed_dependencies_by_product":affected,
+                "artifacts_verified": raw.as_ref().map(Result::is_ok).or_else(|| products.as_ref().filter(|p| p.total>0).map(|p| p.issues.is_empty())),
+                "artifacts":products, "bundle_files_verified":bundle_files,
                 "bundle_verified": bundle.as_ref().map(Result::is_ok),
-                "installed_revision":installed, "runtime":process, "last_attempt":last
+                "bundle_issue": bundle.as_ref().and_then(|r|r.as_ref().err()).and_then(|e|e.downcast_ref::<inspection::Issue>()),
+                "installed_revision":installed, "runtime":process, "last_attempt":last, "recent_builds":samples
             })
         );
     } else {
+        if (opts.status || opts.plan)
+            && let Some(minimum) = &cfg.minimum_smart_build
+        {
+            println!(
+                "Smart Build {} (minimum {minimum})",
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+        if let Some(current) = worktree {
+            current.describe("Current Git");
+        }
+        if opts.status
+            && let Some(built) = origin.and_then(|source| source.git.as_ref())
+        {
+            built.describe("Built from Git");
+        }
         if opts.plan {
             describe(cfg, opts, old)?;
+            if !affected.is_empty() {
+                println!(
+                    "Changed dependencies per product from the last Cargo build (Cargo decides what to rebuild):"
+                );
+                for (name, count) in affected {
+                    println!("  {name}: {count}");
+                }
+            }
         }
         if old.is_some() && changes.is_empty() && opts.plan {
             println!("Declared inputs unchanged");
+        }
+        if let Some(n) = bundle_files {
+            println!("Installed app: verified signature, identity and all {n} files.");
+        }
+        if let Some(products) = products {
+            products.describe();
         }
         if let Some(Err(e)) = &bundle {
             println!("Delivery needs attention: {e:#}");
@@ -259,6 +362,15 @@ pub fn inspect(
             }
             if let Some(activity) = process {
                 println!("Bundle processes: {activity} (loaded version not established)");
+            }
+            if samples.len() > 1 {
+                let mut times: Vec<_> = samples.iter().map(|s| s.elapsed_ms).collect();
+                times.sort_unstable();
+                let n = times.len();
+                let median = times[n / 2].midpoint(times[(n - 1) / 2]);
+                println!(
+                    "Last {n} successful builds: median {median} ms (excluding staged and unchanged apps)."
+                );
             }
             if let Some(summary) = last {
                 println!(
@@ -288,7 +400,13 @@ pub fn inspect(
             }
         }
         if opts.check && state == "verified" {
-            println!("Declared inputs and recorded outputs match.");
+            if cfg.app.is_some() {
+                println!(
+                    "Declared inputs and installed app match. No rebuild required to use this app."
+                );
+            } else {
+                println!("Declared inputs and recorded outputs match.");
+            }
         }
     }
     Ok(!opts.check || state == "verified")

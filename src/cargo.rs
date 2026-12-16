@@ -66,6 +66,7 @@ fn collect(
     library: bool,
     products: &mut Products,
     cached: &mut Vec<PathBuf>,
+    events: &progress::Events,
 ) -> Result<()> {
     cmd.args(["--locked", "--message-format=json-render-diagnostics"]);
     if cfg.offline {
@@ -107,6 +108,14 @@ fn collect(
             let target = &msg["target"];
             let kind = &target["kind"][0];
             let name = target["name"].as_str().context("missing target name")?;
+            if msg["fresh"] != true || kind == "bin" || kind == "cdylib" {
+                let event = if msg["fresh"] == true {
+                    "cargo_fresh"
+                } else {
+                    "cargo_built"
+                };
+                let _ = events.send((event, name.to_owned()));
+            }
             let path = if library && kind == "cdylib" {
                 let files = msg["filenames"]
                     .as_array()
@@ -171,7 +180,11 @@ enum Evidence {
     },
 }
 
-fn dependency_hash(path: &Path, inputs: &Hashes) -> Result<Option<String>> {
+fn dependency_hash(
+    path: &Path,
+    inputs: &Hashes,
+    consumers: Option<&mut Consumers>,
+) -> Result<Option<String>> {
     let dep = path.with_extension("d");
     match dep.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -193,6 +206,17 @@ fn dependency_hash(path: &Path, inputs: &Hashes) -> Result<Option<String>> {
             relevant.insert(key.to_owned(), hash);
         }
     }
+    if let Some(map) = consumers {
+        let component = path
+            .file_name()
+            .context("missing product name")?
+            .to_string_lossy();
+        for key in relevant.keys() {
+            map.entry(key.clone())
+                .or_default()
+                .push(component.to_string());
+        }
+    }
     Ok(Some(
         blake3::hash(&serde_json::to_vec(&relevant)?)
             .to_hex()
@@ -206,6 +230,7 @@ fn check_reuse(
     inputs: &Hashes,
     outputs: &Hashes,
     cached: &[PathBuf],
+    consumers: &mut Consumers,
 ) -> Result<BTreeMap<PathBuf, Evidence>> {
     let mut known: BTreeMap<PathBuf, Evidence> = if cache.try_exists()? {
         serde_json::from_slice(&fs::read(cache)?)?
@@ -213,7 +238,7 @@ fn check_reuse(
         BTreeMap::new()
     };
     for (path, hash) in outputs.iter() {
-        let dependencies = dependency_hash(path, inputs)?;
+        let dependencies = dependency_hash(path, inputs, Some(consumers))?;
         if cached.contains(path) {
             let (prior, proof) = match known.get(path) {
                 Some(Evidence::Product { hash, dependencies }) => {
@@ -231,7 +256,7 @@ fn check_reuse(
                 None if prior.is_some()
                     && old.is_some_and(|r| r.outputs.get(path) == Some(hash)) =>
                 {
-                    dependency_hash(path, &old.context("missing prior receipt")?.inputs)?
+                    dependency_hash(path, &old.context("missing prior receipt")?.inputs, None)?
                 }
                 other => other,
             };
@@ -258,6 +283,7 @@ pub fn build(
     old: Option<&Receipt>,
     inputs: &Hashes,
     outputs: &mut Hashes,
+    consumers: &mut Consumers,
     attempt: &mut Attempt,
 ) -> Result<Products> {
     let mut products = Products::default();
@@ -280,7 +306,14 @@ pub fn build(
         for bin in &cfg.bins {
             cmd.arg("--bin").arg(bin);
         }
-        collect(&mut cmd, cfg, false, &mut products, &mut cached)?;
+        collect(
+            &mut cmd,
+            cfg,
+            false,
+            &mut products,
+            &mut cached,
+            &attempt.events,
+        )?;
         ensure!(
             !products.bins.is_empty() && cfg.bins.iter().all(|b| products.bins.contains_key(b)),
             "missing binary targets"
@@ -301,6 +334,7 @@ pub fn build(
             true,
             &mut products,
             &mut cached,
+            &attempt.events,
         )?;
         ensure!(
             products.library.is_some(),
@@ -314,8 +348,8 @@ pub fn build(
     attempt.phase("verification");
     let cache = Path::new(STATE).join("cargo.json");
     outputs.extend(snapshot(products.paths().cloned())?);
-    let known =
-        check_reuse(&cache, old, inputs, outputs, &cached).context(Blocked("cargo_reuse"))?;
+    let known = check_reuse(&cache, old, inputs, outputs, &cached, consumers)
+        .context(Blocked("cargo_reuse"))?;
     let target = if cfg.app.is_some() {
         image::HOST.to_owned()
     } else {
