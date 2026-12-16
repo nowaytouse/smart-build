@@ -203,10 +203,9 @@ fn verify_signature(path: &Path) -> Result<()> {
         .arg(path))
 }
 
-fn test(a: &Bundle, staged: &Path, host: &Path) -> Result<()> {
-    if a.self_test.is_empty() {
-        return Ok(());
-    }
+fn test(a: &Bundle, staged: &Path, host: &Path, attempt: &mut Attempt) -> Result<()> {
+    let timings = &mut attempt.data.self_test_ms;
+    let started = std::time::Instant::now();
     let root = tempfile::Builder::new()
         .prefix("self-test-")
         .permissions(fs::Permissions::from_mode(0o700))
@@ -239,16 +238,77 @@ fn test(a: &Bundle, staged: &Path, host: &Path) -> Result<()> {
         check_image(host, &exe)?;
     }
     let mut cmd = Command::new(exe);
-    cmd.args(&a.self_test).env("TMPDIR", &state);
-    for key in &a.macos.test_state_env {
-        cmd.env(key, &state);
+    cmd.args(&a.self_test)
+        .env("SMART_BUILD_SELF_TEST_TIMINGS", "1");
+    timings.insert("setup".into(), started.elapsed().as_millis() as u64);
+    run_test(a, &a.name, cmd, &state, timings)?;
+    let detail = state.join("self-test-timings.json");
+    if detail.try_exists().unwrap_or(true) {
+        match test_detail(&detail) {
+            Ok(values) => timings.extend(values.into_iter().map(|(k, v)| (format!("host.{k}"), v))),
+            Err(_) => eprintln!("Warning: invalid self-test timings ignored"),
+        }
     }
-    println!("Running {} self-test", a.name);
+    for (i, h) in a
+        .macos
+        .helpers
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| !h.self_test.is_empty())
+    {
+        let contents = staged
+            .join("Contents/Helpers")
+            .join(format!("{}.app", h.name))
+            .join("Contents");
+        let info = native::plist(&contents.join("Info.plist"))?;
+        let name = native::string(&info, "CFBundleExecutable")?;
+        component(name)?;
+        let mut cmd = Command::new(contents.join("MacOS").join(name));
+        cmd.args(&h.self_test);
+        let isolated = temp.join(format!("helper-{i}"));
+        fs::create_dir(&isolated)?;
+        run_test(a, &h.name, cmd, &isolated, timings)?;
+    }
+    Ok(())
+}
+
+fn test_detail(path: &Path) -> Result<BTreeMap<String, u64>> {
+    use std::io::Read;
+    ensure!(path.symlink_metadata()?.is_file(), "expected a timing file");
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(16385).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 16384, "oversize timing report");
+    let values: BTreeMap<String, u64> = serde_json::from_slice(&bytes)?;
+    ensure!(
+        values.len() <= 64
+            && values.keys().all(|k| (1..=64).contains(&k.len())
+                && k.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))),
+        "invalid timing labels"
+    );
+    Ok(values)
+}
+
+fn run_test(
+    a: &Bundle,
+    name: &str,
+    mut cmd: Command,
+    state: &Path,
+    timings: &mut BTreeMap<String, u64>,
+) -> Result<()> {
+    cmd.env("TMPDIR", state);
+    for key in &a.macos.test_state_env {
+        cmd.env(key, state);
+    }
+    println!("Running {name} self-test");
+    let spawn = std::time::Instant::now();
     let mut child = cmd.spawn()?;
+    timings.insert(format!("{name}.spawn"), spawn.elapsed().as_millis() as u64);
     let start = std::time::Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "self-test failed: {status}");
+            timings.insert(format!("{name}.run"), start.elapsed().as_millis() as u64);
+            ensure!(status.success(), "{name} self-test failed: {status}");
             return Ok(());
         }
         if start.elapsed().as_secs() >= 60 {
@@ -340,7 +400,7 @@ fn assemble(
     if !a.self_test.is_empty() {
         attempt.phase("self_test");
         attempt.data.self_test_passed = Some(false);
-        test(a, staged, &host)?;
+        test(a, staged, &host, attempt)?;
         attempt.data.self_test_passed = Some(true);
         attempt.phase("verification");
     }
@@ -470,10 +530,18 @@ pub fn deploy(
             if let Some(old) = prior {
                 copy_binary(&source, target, &old.outputs)?;
                 let _ = attempt.events.send(("swift_reused", name.into()));
+                attempt
+                    .data
+                    .swift_products
+                    .insert(key.clone(), "installed".into());
                 println!("cached: Swift {name}");
                 attempt.data.reused += 1;
             } else if !opts.force && checkpoint.restore(&fingerprint, target)? {
                 let _ = attempt.events.send(("swift_resumed", name.into()));
+                attempt
+                    .data
+                    .swift_products
+                    .insert(key.clone(), "checkpoint".into());
                 println!("resumed: Swift {name}");
                 attempt.data.reused += 1;
             } else {
@@ -481,6 +549,7 @@ pub fn deploy(
                 let _ = attempt.events.send(("swift_start", name.into()));
                 a.macos
                     .compile(target, helper.map_or(&a.swift, |h| &h.swift), helper, jobs)?;
+                attempt.data.swift_products.insert(key, "built".into());
                 attempt.data.built += 1;
                 attempt.phase("verification");
                 current()?;

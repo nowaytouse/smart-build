@@ -19,6 +19,14 @@ fn on_path() -> impl Iterator<Item = PathBuf> {
         .filter_map(binary)
 }
 
+pub fn source() -> &'static str {
+    match (env::current_exe(), on_path().next()) {
+        (Ok(exe), Some(path)) if exe == path => "PATH",
+        (Ok(_), _) => "explicit",
+        _ => "unavailable",
+    }
+}
+
 pub fn path_differs() -> bool {
     on_path()
         .next()

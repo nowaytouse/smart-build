@@ -659,13 +659,14 @@ fn execute(opts: &Options) -> Result<bool> {
     let origin = provenance::Origin::capture(&cfg, &before, &config)?;
     let changes = report::changes(previous.as_ref(), &before, true);
     let samples = report::samples(&receipt);
-    let estimate = if opts.force || opts.stage || opts.adopt {
-        None
+    let profile = if opts.force || opts.stage || opts.adopt {
+        String::new()
     } else {
-        report::estimate(&samples, &changes)
+        report::profile(&cfg, previous.as_ref(), &before)
     };
+    let estimate = report::estimate(&samples, &changes, &profile);
     progress::monitor(opts.events.as_deref(), estimate, |events| {
-        Attempt::run(&receipt, changes, events, samples, |attempt| {
+        Attempt::run(&receipt, changes, events, samples, profile, |attempt| {
             let mut outputs = Hashes::new();
             let mut consumers = Consumers::new();
             #[cfg(target_os = "macos")]

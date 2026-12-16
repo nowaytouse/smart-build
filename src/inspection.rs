@@ -95,8 +95,5 @@ impl Products {
         for issue in &self.issues {
             println!("  {}: {}", issue.component, issue.reason);
         }
-        if self.missing != 0 {
-            println!("Missing build products will be rebuilt when needed for packaging.");
-        }
     }
 }

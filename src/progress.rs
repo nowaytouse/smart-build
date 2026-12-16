@@ -50,9 +50,9 @@ pub fn monitor(
                     Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
                         let eta = estimate.map_or_else(String::new, |expected| {
-                            match expected.median_ms.checked_sub(start.elapsed().as_millis() as u64) {
-                                Some(ms) if ms > 0 => format!(" About {}s remaining.", ms.div_ceil(1000)),
-                                _ => " Past the historical median.".into(),
+                            let elapsed=start.elapsed().as_millis() as u64;
+                            if elapsed>=expected.max_ms {" Past the observed range.".into()} else {
+                                format!(" Observed range: {} to {}s remaining ({} confidence).", expected.min_ms.saturating_sub(elapsed)/1000,(expected.max_ms-elapsed).div_ceil(1000),expected.confidence)
                             }
                         });
                         eprintln!("[smart-build] {phase}, {}s elapsed, {}s since last event. Still waiting.{eta}",
@@ -73,7 +73,7 @@ pub fn monitor(
                         .filter(|ms| *ms > 0 && event != "finish");
                     let row = serde_json::json!({"schema":1,"event":event,"phase":phase,
                         "detail":detail,"elapsed_ms":elapsed,"quiet_ms":last.elapsed().as_millis(),
-                        "remaining_ms":remaining});
+                        "remaining_ms":remaining,"estimate":estimate.filter(|e| elapsed<e.max_ms && event!="finish")});
                     if let Err(error) = writeln!(out, "{row}") {
                         eprintln!("Warning: event log stopped: {error}");
                         file = None;

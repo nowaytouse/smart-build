@@ -4,6 +4,10 @@ use std::collections::BTreeSet;
 
 type Names = BTreeSet<String>;
 
+pub(crate) fn automatic(a: &Bundle, old: &Receipt) -> bool {
+    a.destination().is_dir() && old.outputs.keys().any(|p| p.is_absolute() && !p.exists())
+}
+
 pub(crate) fn select(
     cfg: &Recipe,
     opts: &Options,
@@ -19,14 +23,8 @@ pub(crate) fn select(
         ensure!(opts.from_installed.is_none(), "no installed build receipt");
         return Ok(Default::default());
     };
-    let automatic = opts.from_installed.is_none();
-    if automatic
-        && (opts.force
-            || opts.adopt
-            || opts.stage
-            || !a.destination().is_dir()
-            || !old.outputs.keys().any(|p| p.is_absolute() && !p.exists()))
-    {
+    let by_default = opts.from_installed.is_none();
+    if by_default && (opts.force || opts.adopt || opts.stage || !automatic(a, old)) {
         return Ok(Default::default());
     }
     let rebuild = if opts.from_installed == Some(Installed::All) {
@@ -36,10 +34,10 @@ pub(crate) fn select(
         );
         Names::new()
     } else {
-        let plan = plan(cfg, a, old, inputs, automatic);
+        let plan = plan(cfg, a, old, inputs, by_default);
         match plan {
             Ok(names) => names,
-            Err(err) if automatic => {
+            Err(err) if by_default => {
                 eprintln!("Checking all products with Cargo: {err:#}");
                 return Ok(Default::default());
             }
@@ -78,7 +76,7 @@ pub(crate) fn select(
         attempt.cargo_product(lib, "installed");
     }
 
-    if automatic {
+    if by_default {
         for (path, hash) in &old.outputs {
             if !path.starts_with(&dest)
                 && !rebuild
@@ -103,7 +101,7 @@ pub(crate) fn select(
     Ok(products)
 }
 
-fn plan(
+pub(crate) fn plan(
     cfg: &Recipe,
     a: &Bundle,
     old: &Receipt,
@@ -183,17 +181,16 @@ fn plan(
         {
             continue;
         }
-        // Include existing private modules, never infer ownership from a directory alone.
-        if let Some([name]) = old.consumers.get(p).map(Vec::as_slice)
+        // Only existing modules with a complete, named set of binary consumers.
+        if let Some(names) = old.consumers.get(p)
             && inputs.contains_key(p)
             && old.inputs.contains_key(p)
-            && sources
-                .get(name.as_str())
-                .is_some_and(|dir| p.starts_with(dir))
+            && names.iter().all(|n| sources.contains_key(n.as_str()))
+            && names.iter().any(|n| p.starts_with(&sources[n.as_str()]))
             && !p.ends_with("build.rs")
             && p.extension().is_some_and(|s| s == "rs")
         {
-            rebuild.insert(name.clone());
+            rebuild.extend(names.iter().cloned());
             continue;
         }
         let native = a.swift.contains(p)

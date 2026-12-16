@@ -1,6 +1,7 @@
 //! A small diagnostic for the last attempt. It never authorizes reuse or deployment.
 use super::*;
 use std::time::Instant;
+mod plan;
 
 #[derive(Debug)]
 pub struct Blocked(pub &'static str);
@@ -20,6 +21,12 @@ pub struct Summary {
     pub reused: usize,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cargo_products: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub swift_products: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub self_test_ms: BTreeMap<String, u64>,
+    #[serde(default)]
+    profile: String,
     pub self_test_passed: Option<bool>,
     #[serde(default)]
     pub publication_resumed: bool,
@@ -31,6 +38,10 @@ pub struct Summary {
 
 #[derive(Serialize, Deserialize)]
 pub struct Sample {
+    #[serde(default)]
+    profile: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    components: BTreeMap<String, String>,
     elapsed_ms: u64,
     cargo_ms: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -90,6 +101,9 @@ pub struct Estimate {
     pub kind: &'static str,
     pub sample_count: usize,
     pub median_ms: u64,
+    pub min_ms: u64,
+    pub max_ms: u64,
+    pub confidence: &'static str,
     #[serde(skip)]
     pub built: usize,
 }
@@ -98,10 +112,13 @@ impl std::fmt::Display for Estimate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Estimated {:.1}s from {} comparable {} builds (median)",
+            "Estimated {:.1}s from {} comparable {} builds (median, observed {:.1} to {:.1}s, {} confidence)",
             self.median_ms as f64 / 1000.,
             self.sample_count,
-            self.kind
+            self.kind,
+            self.min_ms as f64 / 1000.,
+            self.max_ms as f64 / 1000.,
+            self.confidence
         )
     }
 }
@@ -112,28 +129,81 @@ pub fn samples(receipt: &Path) -> Vec<Sample> {
         .unwrap_or_default()
 }
 
-pub fn estimate(samples: &[Sample], changes: &BTreeMap<String, usize>) -> Option<Estimate> {
-    if changes.is_empty() {
+// Group by the actual builder, test inputs, affected components and availability
+// of previous build products. The digest is diagnostic and grants no reuse.
+pub fn profile(cfg: &Recipe, old: Option<&Receipt>, inputs: &Hashes) -> String {
+    let impact = plan::impacts(cfg, old, inputs);
+    let affected: std::collections::BTreeSet<_> = impact.values().flatten().collect();
+    let unknown: Vec<_> = impact
+        .iter()
+        .filter(|(p, n)| n.is_empty() && p.extension().is_some_and(|e| e == "rs"))
+        .map(|(p, _)| p)
+        .collect();
+    let missing: Vec<_> = old
+        .into_iter()
+        .flat_map(|r| r.outputs.keys())
+        .filter(|p| p.is_absolute() && !p.is_file())
+        .map(|p| p.file_name())
+        .collect();
+    let tests: Hashes = inputs
+        .iter()
+        .filter(|(p, _)| *p == Path::new("<recipe>") || p.to_string_lossy().starts_with("<swift-"))
+        .map(|(p, v)| (p.clone(), v.clone()))
+        .collect();
+    let key = (
+        env!("CARGO_PKG_VERSION"),
+        env!("SMART_BUILD_REVISION"),
+        cfg.jobs,
+        old.is_some(),
+        missing,
+        affected,
+        unknown,
+        tests,
+    );
+    serde_json::to_vec(&key)
+        .map(|bytes| blake3::hash(&bytes).to_string())
+        .unwrap_or_default()
+}
+
+pub fn estimate(
+    samples: &[Sample],
+    changes: &BTreeMap<String, usize>,
+    profile: &str,
+) -> Option<Estimate> {
+    if changes.is_empty() || profile.is_empty() {
         return None;
     }
-    let mut comparable = samples
-        .iter()
-        .filter(|s| !s.publication_resumed && s.elapsed_ms > 0 && s.input_changes == *changes);
+    let mut comparable = samples.iter().filter(|s| {
+        !s.publication_resumed
+            && s.elapsed_ms > 0
+            && s.input_changes == *changes
+            && s.profile == profile
+    });
     let first = comparable.next()?;
     let kind = first.kind();
     let mut times = vec![first.elapsed_ms];
     for s in comparable {
         if kind == "unclassified"
             || s.kind() != kind
+            || s.components != first.components
             || (s.built, s.reused) != (first.built, first.reused)
         {
             return None;
         }
         times.push(s.elapsed_ms);
     }
+    let min_ms = *times.iter().min()?;
+    let max_ms = *times.iter().max()?;
     (times.len() >= 2).then(|| Estimate {
         kind,
         sample_count: times.len(),
+        confidence: if times.len() < 5 || max_ms > min_ms.saturating_mul(2) {
+            "low"
+        } else {
+            "moderate"
+        },
+        min_ms,
+        max_ms,
         median_ms: median(times),
         built: first.built,
     })
@@ -147,6 +217,7 @@ struct Group {
 
 #[derive(Serialize)]
 struct History {
+    components: BTreeMap<String, BTreeMap<String, usize>>,
     latest_kind: &'static str,
     groups: BTreeMap<&'static str, Group>,
     sample_count: usize,
@@ -167,7 +238,15 @@ fn history(samples: &[Sample]) -> Option<History> {
     let latest_kind = latest.kind();
     let mut groups = BTreeMap::<_, Vec<u64>>::new();
     let mut phases = BTreeMap::<String, Vec<u64>>::new();
+    let mut components = BTreeMap::<String, BTreeMap<String, usize>>::new();
     for sample in samples {
+        for (name, source) in &sample.components {
+            *components
+                .entry(name.clone())
+                .or_default()
+                .entry(source.clone())
+                .or_default() += 1;
+        }
         let kind = sample.kind();
         groups.entry(kind).or_default().push(sample.elapsed_ms);
         if kind != latest_kind {
@@ -190,6 +269,7 @@ fn history(samples: &[Sample]) -> Option<History> {
     let latest_delta_ms = (!prior.is_empty() && latest_kind != "unclassified")
         .then(|| i128::from(latest.elapsed_ms) - i128::from(median(prior.to_vec())));
     Some(History {
+        components,
         latest_kind,
         groups: groups
             .into_iter()
@@ -238,10 +318,22 @@ fn history_combines_cargo_steps_without_inventing_missing_timings() {
     summary.record();
     let stats = history(&summary.samples).unwrap();
     let changes = &summary.input_changes;
-    assert!(estimate(&summary.samples[..1], changes).is_none());
-    assert!(estimate(&summary.samples, changes).is_none());
-    assert!(estimate(&summary.samples, &BTreeMap::new()).is_none());
-    let expected = estimate(&summary.samples[..2], changes).unwrap();
+    assert!(estimate(&summary.samples, changes, "new").is_none());
+    for sample in &mut summary.samples {
+        sample.profile = "new".into();
+    }
+    assert!(estimate(&summary.samples[..1], changes, "new").is_none());
+    assert!(estimate(&summary.samples, changes, "new").is_none());
+    assert!(estimate(&summary.samples, &BTreeMap::new(), "new").is_none());
+    let expected = estimate(&summary.samples[..2], changes, "new").unwrap();
+    assert_eq!(
+        (expected.min_ms, expected.max_ms, expected.confidence),
+        (10, 20, "low")
+    );
+    summary.samples[1]
+        .components
+        .insert("other".into(), "built".into());
+    assert!(estimate(&summary.samples[..2], changes, "new").is_none());
     assert_eq!(
         (expected.kind, expected.sample_count, expected.median_ms),
         ("revision_only", 2, 15)
@@ -268,6 +360,13 @@ impl Summary {
         self.samples.insert(
             0,
             Sample {
+                profile: self.profile.clone(),
+                components: self
+                    .cargo_products
+                    .iter()
+                    .chain(&self.swift_products)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
                 elapsed_ms: self.phase_ms.values().sum(),
                 cargo_ms: ["cargo", "cargo_library"]
                     .iter()
@@ -325,6 +424,7 @@ impl Attempt {
         input_changes: BTreeMap<String, usize>,
         events: progress::Events,
         samples: Vec<Sample>,
+        profile: String,
         build: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let file = receipt.with_extension("last.json");
@@ -334,6 +434,7 @@ impl Attempt {
             events,
             data: Summary {
                 samples,
+                profile,
                 input_changes,
                 outcome: "unfinished".into(),
                 phase: "build".into(),
@@ -537,7 +638,21 @@ pub fn inspect(
         .as_mut()
         .map(|s| std::mem::take(&mut s.samples))
         .unwrap_or_default();
-    let estimate = estimate(&samples, &changes);
+    let estimate = opts
+        .plan
+        .then(|| estimate(&samples, &changes, &profile(cfg, old, inputs)))
+        .flatten();
+    let decision = opts.plan.then(|| {
+        plan::decide(
+            cfg,
+            old,
+            inputs,
+            products.as_ref(),
+            state,
+            tools.as_ref().is_some_and(Vec::is_empty) && sdk_changed == Some(false),
+        )
+    });
+    let impact = opts.plan.then(|| plan::impacts(cfg, old, inputs));
     let installed = bundle
         .as_ref()
         .and_then(|r| r.as_ref().ok())
@@ -547,12 +662,13 @@ pub fn inspect(
             "{}",
             serde_json::json!({
                 "schema": 1, "status": state, "backend":backend, "builder":env!("SMART_BUILD_REVISION"),
-                "builder_version": env!("CARGO_PKG_VERSION"),
+                "builder_version": env!("CARGO_PKG_VERSION"), "builder_source":versions::source(),
                 "builder_policy": {"minimum":cfg.minimum_smart_build,"pinned":inputs.contains_key(Path::new("<builder>"))},
                 "target": if backend=="cargo" { Some(image::cargo_target(opts.target.as_deref())?) }
                     else if cfg.external.is_some() {None} else {Some(image::HOST.into())},
                 "inspection": if opts.installed.is_some() {"selected_copy"} else {"project"},
                 "plan": opts.plan.then(|| serde_json::json!({
+                    "decision":decision, "impact":impact,
                     "cargo_bins":cfg.cargo_bins(), "cdylib":cfg.cdylib.is_some(),
                     "managed_app":cfg.app.is_some(),
                     "changed_rust_tools":tools, "sdk_build":sdk_build, "sdk_changed":sdk_changed,
@@ -572,12 +688,17 @@ pub fn inspect(
             })
         );
     } else {
-        if (opts.status || opts.plan)
-            && let Some(minimum) = &cfg.minimum_smart_build
-        {
+        if opts.status || opts.plan {
+            let minimum = cfg
+                .minimum_smart_build
+                .as_deref()
+                .map(|m| format!(" (minimum {m})"))
+                .unwrap_or_default();
             println!(
-                "Smart Build {} (minimum {minimum})",
-                env!("CARGO_PKG_VERSION")
+                "Smart Build {}{minimum} via {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                versions::source(),
+                env!("SMART_BUILD_REVISION")
             );
         }
         if let Some(current) = worktree {
@@ -593,8 +714,12 @@ pub fn inspect(
                 "PATH selects another smart-build. Run this CLI with --versions to compare installations."
             );
         }
-        if opts.plan {
-            describe(cfg, opts, old)?;
+        if let (Some(decision), Some(impact)) = (decision, impact) {
+            decision.describe(&impact);
+            if decision.action != "up_to_date" {
+                println!("Configured recipe (conditional):");
+                describe(cfg, opts, old)?;
+            }
             if let Some(estimate) = estimate {
                 println!("{estimate}");
             }
@@ -654,6 +779,16 @@ pub fn inspect(
                         group.sample_count, group.median_ms
                     );
                 }
+                for (name, counts) in stats.components {
+                    println!(
+                        "  {name}: {}",
+                        counts
+                            .iter()
+                            .map(|(source, n)| format!("{source} {n}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
                 println!("Latest successful build: {}", stats.latest_kind);
                 if let Some(delta) = stats.latest_delta_ms {
                     println!("  Change vs prior median of this type: {delta:+} ms");
@@ -680,6 +815,12 @@ pub fn inspect(
                         .collect();
                     if !names.is_empty() {
                         println!("  Rust products ({action}): {}", names.join(", "));
+                    }
+                }
+                if !summary.self_test_ms.is_empty() {
+                    println!("  Self-test details (overlapping timings, not additive):");
+                    for (name, ms) in &summary.self_test_ms {
+                        println!("    {name}: {ms} ms");
                     }
                 }
                 if summary.outcome == "unfinished" {

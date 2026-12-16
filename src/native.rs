@@ -43,6 +43,8 @@ pub struct Helper {
     pub parse_as_library: bool,
     #[serde(default)]
     pub warnings_as_errors: bool,
+    #[serde(default)]
+    pub self_test: Vec<String>,
 }
 
 impl Helper {
@@ -166,6 +168,10 @@ impl Mac {
         }
         for h in &self.helpers {
             component(&h.name)?;
+            ensure!(
+                h.self_test.is_empty() || !a.self_test.is_empty(),
+                "helper tests require a host self-test"
+            );
             ensure!(!h.swift.is_empty(), "helper requires Swift sources");
             for p in &h.swift {
                 ensure!(

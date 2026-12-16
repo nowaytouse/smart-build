@@ -19,8 +19,15 @@ fn checked(a: &Bundle, name: &str) -> Result<PathBuf> {
     let dir = recovery::private_candidate(name)?;
     let marker = dir.join(MARKER);
     ensure!(
-        marker.symlink_metadata()?.is_file() && fs::read_dir(&dir)?.count() == 2,
-        "missing preview receipt or extra files"
+        marker
+            .symlink_metadata()
+            .context("no readable preview receipt; ownership unproven")?
+            .is_file(),
+        "invalid preview receipt"
+    );
+    ensure!(
+        fs::read_dir(&dir)?.count() == 2,
+        "extra files in preview directory"
     );
     let dest = a.destination();
     let app = dir.join(&dest);
@@ -74,14 +81,18 @@ pub(crate) fn manage(a: &Bundle, remove: Option<&str>) -> Result<()> {
         sizes.values().sum::<u64>()
     );
     for (name, bytes) in sizes {
-        let status = if !name.starts_with("candidate-") {
-            ""
-        } else if checked(a, &name).is_ok() {
-            " (verified preview)"
-        } else {
-            " (protected)"
+        let status = match name.as_str() {
+            "Swift checkpoints" => "reused after fingerprint and image checks".into(),
+            "Other state" => "receipts and recovery data; retained".into(),
+            _ => match checked(a, &name) {
+                Ok(_) => format!("(verified preview) smart-build --prune-staged {name}"),
+                Err(error) => format!("(protected) {error}. Keep for manual review"),
+            },
         };
-        println!("  {name}: {bytes} bytes{status}");
+        println!(
+            "  {name}: {bytes} bytes ({:.1} MiB) {status}",
+            bytes as f64 / 1048576.
+        );
     }
     Ok(())
 }

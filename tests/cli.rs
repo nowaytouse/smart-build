@@ -475,7 +475,9 @@ fn installed_delivery_survives_evicted_build_products() {
     fs::write(backup.join("keep"), "mine").unwrap();
     let listing = cli(root, &["--cache"], true);
     assert!(
-        listing.contains("verified preview") && listing.contains("protected"),
+        listing.contains("verified preview")
+            && listing.contains("protected")
+            && listing.contains("--prune-staged"),
         "{listing}"
     );
     cli(root, &["--prune-staged", "candidate-Backup"], false);
@@ -528,9 +530,11 @@ fn build_events_are_jsonl_and_cannot_overwrite_a_prior_log() {
     assert!(!root.join("other.jsonl").exists());
     assert!(rows.iter().all(|r| r["remaining_ms"].is_null()));
 
+    fs::write(root.join("src/main.rs"), "fn main(){println!(\"warm\");}").unwrap();
+    cli(root, &[], true);
     let last = root.join(".smart-build/receipt.last.json");
     let mut history: serde_json::Value = serde_json::from_slice(&fs::read(&last).unwrap()).unwrap();
-    let sample = serde_json::json!({"elapsed_ms":12000,"cargo_ms":100,"input_changes":{"rust":1},"built":0,"reused":1});
+    let sample = serde_json::json!({"profile":history["profile"],"elapsed_ms":12000,"cargo_ms":100,"input_changes":{"rust":1},"built":0,"reused":1});
     history["samples"] = serde_json::json!([sample, sample]);
     fs::write(last, history.to_string()).unwrap();
     fs::write(
@@ -764,6 +768,12 @@ fn evicted_workers_are_selected_by_cargo_evidence_and_revision_policy() {
     git(&["commit", "-qm", "first"]);
     cli(root, &[], true);
     let target = root.join("target");
+    let initial = report(root, &["--plan"], true);
+    let plan = &initial["plan"]["decision"];
+    assert_eq!(plan["action"], "up_to_date", "{initial}");
+    assert_eq!(plan["self_test"], false);
+    assert_eq!(plan["deploy"], false);
+    assert_eq!(plan["sign"], false);
     fs::remove_dir_all(&target).unwrap();
     let app = root.join("Demo.app/Contents/MacOS");
     let aux = app.join("other");
@@ -794,6 +804,20 @@ fn evicted_workers_are_selected_by_cargo_evidence_and_revision_policy() {
         "pub fn run(){println!(\"updated\");}",
     )
     .unwrap();
+    let forecast = report(root, &["--plan"], true);
+    assert_eq!(
+        forecast["plan"]["impact"]["src/private.rs"],
+        serde_json::json!(["aux"])
+    );
+    assert_eq!(
+        forecast["plan"]["decision"]["reuse"],
+        serde_json::json!(["worker"])
+    );
+    assert_eq!(
+        forecast["plan"]["decision"]["cargo_check"],
+        serde_json::json!(["aux"])
+    );
+    assert!(!target.exists());
     cli(root, &args, true);
     assert_eq!(fs::read(&aux).unwrap(), installed);
     assert!(target.join("release/aux").exists());
@@ -825,6 +849,89 @@ fn evicted_workers_are_selected_by_cargo_evidence_and_revision_policy() {
     cli(root, &args, false);
     cli(root, &[], true);
     assert!(target.join("release/worker").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn shared_module_keeps_the_independent_worker_after_eviction() {
+    let tmp = project();
+    let root = tmp.path();
+    fs::create_dir(root.join("src/bin")).unwrap();
+    for name in ["left", "right"] {
+        fs::write(
+            root.join(format!("src/bin/{name}.rs")),
+            "#[path=\"../common.rs\"] mod shared; fn main(){shared::run()}",
+        )
+        .unwrap();
+    }
+    let shared = root.join("src/common.rs");
+    fs::write(&shared, "pub fn run(){}").unwrap();
+    let manifest = root.join("Cargo.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        manifest,
+        format!("{original}\n[workspace.metadata.smart-build]\nreuse-after-clean=true\n"),
+    )
+    .unwrap();
+    fs::write(root.join("SmartBuild.toml"), "inputs=['Cargo.toml','Cargo.lock','src']\nbins=['worker','left','right']\n[app]\nname='Demo'\nexecutable='worker'\nidentifier='org.example.shared'").unwrap();
+    cli(root, &[], true);
+    fs::remove_dir_all(root.join("target")).unwrap();
+    fs::write(shared, "pub fn run(){println!(\"changed\");}").unwrap();
+    let before = report(root, &["--plan"], true);
+    let decision = &before["plan"]["decision"];
+    assert_eq!(
+        decision["cargo_check"],
+        serde_json::json!(["left", "right"])
+    );
+    assert_eq!(decision["reuse"], serde_json::json!(["worker"]));
+    cli(root, &[], true);
+    let after = report(root, &["--check"], true);
+    assert_eq!(
+        after["last_attempt"]["cargo_products"],
+        serde_json::json!({"left":"built","right":"built","worker":"installed"})
+    );
+    assert!(!root.join("target/release/worker").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn helper_failure_blocks_publication_even_when_host_reports_timings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("Helper")).unwrap();
+    fs::write(root.join("main.swift"),r##"import Foundation
+let file = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TMPDIR"]!).appendingPathComponent("self-test-timings.json")
+try! Data(#"{"layout":13}"#.utf8).write(to:file)"##).unwrap();
+    let helper = root.join("Helper/main.swift");
+    fs::write(&helper, "print(1)").unwrap();
+    fs::write(
+        root.join("Helper/Info.plist"),
+        r#"<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>TestHelper</string>
+<key>CFBundleIdentifier</key><string>org.example.helper</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+    fs::write(root.join("SmartBuild.toml"),"[app]\nname='Demo'\nidentifier='org.example.host'\nswift=['main.swift']\nself_test=['test']\n[[app.macos.helpers]]\nname='Helper'\nplist='Helper/Info.plist'\nswift=['Helper/main.swift']\nself_test=['test']").unwrap();
+    cli(root, &[], true);
+    let after = report(root, &["--check"], true);
+    assert_eq!(after["last_attempt"]["self_test_ms"]["host.layout"], 13);
+    let previous =
+        fs::read(root.join("Demo.app/Contents/Helpers/Helper.app/Contents/MacOS/TestHelper"))
+            .unwrap();
+    fs::write(helper, "import Darwin\nexit(8)").unwrap();
+    assert!(cli(root, &[], false).contains("Helper self-test failed"));
+    assert_eq!(
+        fs::read(root.join("Demo.app/Contents/Helpers/Helper.app/Contents/MacOS/TestHelper"))
+            .unwrap(),
+        previous
+    );
+    assert_eq!(
+        report(root, &["--status"], true)["last_attempt"]["self_test_passed"],
+        false
+    );
 }
 
 #[cfg(target_os = "macos")]

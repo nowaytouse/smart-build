@@ -25,8 +25,18 @@ Remove any previous builder pin and its entry in `inputs` when switching to a
 minimum. Keep the ordinary Cargo.lock for the application. Updating project
 dependencies remains a separate, explicit Cargo operation.
 
-For privileged releases that need an exact builder, opt in by committing the
-tested 40-character Git revision in `SmartBuild.lock`. Install it in CI with
+For releases, store a tested 40-character revision in
+`.github/smart-build-revision` outside the recipe inputs. Install it in an
+isolated CI directory so local development keeps using the current CLI.
+
+```sh
+rev=$(cat .github/smart-build-revision)
+cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$rev" --root "$RUNNER_TEMP/builder" smart-build
+"$RUNNER_TEMP/builder/bin/smart-build" --version
+```
+
+Only projects requiring an exact builder for every invocation should put the
+revision in `SmartBuild.lock` and install it with
 
 ```sh
 cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$(cat SmartBuild.lock)" smart-build
@@ -50,7 +60,7 @@ Cargo.lock first. Cargo controls compilation and dependency freshness.
 | `smart-build --target <triple>` | Build Cargo binaries for one target. Repeat the same option for checks. |
 | `smart-build --verify-binary <file> --target <triple>` | Inspect a native executable without running it, including each slice of a universal Mac binary. |
 | `smart-build --debug` | Build Cargo binaries with the dev profile. Each profile and target has a separate receipt. |
-| `smart-build --plan` | Show input changes, output drift and the configured build steps without compiling or deploying. |
+| `smart-build --plan` | Show expected work, affected components, and output drift without compiling or deploying. |
 | `smart-build --versions` | Show the running CLI, the first match on the absolute PATH entries and Cargo records for other installations. |
 | `smart-build --status` | Compare the current files with the successful receipt and show the latest attempt, phase times and reuse counts. |
 | `smart-build --check --installed <path>` | Check a specific copy of a managed app, such as the one in Applications. Also works with `--status` or `--verify`. |
@@ -109,10 +119,10 @@ isolated edits to Swift sources, resources and existing Rust files under a
 crate's `src`. Declare all build inputs explicitly, including Cargo.toml,
 Cargo.lock, build scripts and environment inputs. Smart Build checks Cargo's
 target declarations, toolchain, SDK and dependency fingerprints. A changed
-Rust file must belong to exactly one binary. Cargo builds those binaries,
-and at least one independent Rust product must remain. Shared Rust edits,
-added files, missing evidence or a changed build configuration require a normal
-build. The strict `--from-installed` form still rejects any changed input.
+Rust module can have several named binary consumers if it belongs to one
+of their source trees. Cargo handles all those binaries. At least one
+independent Rust product must remain. Added files, unknown dependencies and
+changes shared by every product require a normal build. The strict `--from-installed` form still rejects any changed input.
 
 To use this selection automatically on a normal build after removing Cargo
 outputs, opt in at the workspace root in `Cargo.toml` and build once.
@@ -141,6 +151,11 @@ Only explicit previews created by 0.8 or newer qualify. The command checks
 the directory, preview receipt, contents, modes, signature and observed
 processes again under the project lock. It leaves backups, interrupted
 deployments, unrecognized directories and Cargo's target tree alone.
+
+Use `plan.decision` for expected work and `plan.impact` for the last recorded
+consumers of each changed input. An empty list means there is no per-product
+evidence. Even an up-to-date forecast requires a fresh check at execution.
+`builder_source` distinguishes the first CLI on PATH from an explicit path.
 
 For automation, `--plan`, `--status` and `--check` accept `--json`. Read the
 single schema 1 object on stdout. Human diagnostics on stderr can include
@@ -188,12 +203,26 @@ attempt records the active phase and reports each verified Cargo product as
 `built`, `reused` or `installed`.
 
 For a known input change, `--plan --json` reports `plan.estimate` when at
-least two successes match the change categories and counts and agree on
-build type and component counts. Ordinary builds show that median at startup,
-with remaining time on heartbeats and `remaining_ms` in the event stream.
+least two successes match the builder, recipe, Swift fingerprints, jobs,
+input change counts, affected products and missing outputs. Their actual
+component sources and build type must agree. The estimate includes the
+observed range. Confidence is low below five samples or if the longest run
+exceeds twice the shortest. Otherwise it is moderate. Heartbeats show the
+remaining range. Event records retain the median-based `remaining_ms`.
+`history.components` counts observed builds and reuses without guessing
+how long rebuilding would have taken.
 A missing estimate, an overrun or a completed build has no countdown.
 Publication retries and unexpected compilation on a reuse-only estimate
 withdraw the prediction. Timings never authorize reuse or stop a build.
+
+A helper may set `self_test` inside `[[app.macos.helpers]]` when the host
+also declares a self-test. Both must pass before publishing a new candidate.
+Each receives a separate temporary directory. With
+`SMART_BUILD_SELF_TEST_TIMINGS=1`, the host can write an optional JSON
+object of named millisecond counts to `$TMPDIR/self-test-timings.json`.
+Use up to 64 short ASCII labels containing letters, digits, underscores or
+hyphens. These diagnostics may overlap. An invalid report is ignored and
+never substitutes for the exit status.
 
 ## When Cargo reports a cache hit
 
