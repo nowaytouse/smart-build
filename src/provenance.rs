@@ -81,18 +81,31 @@ impl Worktree {
     }
 }
 
+fn version(tool: &str) -> Option<String> {
+    let out = Command::new(tool).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(std::str::from_utf8(&out.stdout).ok()?.trim().to_owned())
+}
+
 impl Origin {
+    /// Planning advice only. An already delivered App does not require a compiler.
+    pub fn toolchain_changes(&self) -> Option<Vec<&'static str>> {
+        let mut changed = Vec::new();
+        for (tool, saved) in [
+            ("rustc", self.rustc.as_ref()?),
+            ("cargo", self.cargo.as_ref()?),
+        ] {
+            if version(tool)? != *saved {
+                changed.push(tool);
+            }
+        }
+        Some(changed)
+    }
+
     pub fn capture(cfg: &Recipe, inputs: &Hashes, config: &Path) -> Result<Self> {
-        let version = |tool: &str| -> Option<String> {
-            if !cfg.cargo_bins() && cfg.cdylib.is_none() {
-                return None;
-            }
-            let out = Command::new(tool).arg("--version").output().ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            Some(std::str::from_utf8(&out.stdout).ok()?.trim().to_owned())
-        };
+        let rust = cfg.cargo_bins() || cfg.cdylib.is_some();
         let git = Worktree::read(inputs, config);
         if let Some(state) = &git {
             state.describe("Build source");
@@ -101,8 +114,8 @@ impl Origin {
             builder: env!("CARGO_PKG_VERSION").into(),
             builder_revision: env!("SMART_BUILD_REVISION").into(),
             git,
-            rustc: version("rustc"),
-            cargo: version("cargo"),
+            rustc: if rust { version("rustc") } else { None },
+            cargo: if rust { version("cargo") } else { None },
             input_digest: blake3::hash(&serde_json::to_vec(inputs)?)
                 .to_hex()
                 .to_string(),

@@ -59,6 +59,7 @@ Cargo.lock first. Cargo controls compilation and dependency freshness.
 | `smart-build --events <new.jsonl>` | Write phase, component, heartbeat and completion events to a new file relative to the caller. |
 | `smart-build -j 3` | Limit Cargo, SwiftPM and swiftc workers for this build, overriding the recipe's job count. |
 | `smart-build --stage` | Build and test a private candidate. Keep it for inspection without updating the installed app or its receipt. |
+| `smart-build --stage --from-installed` | Repackage a verified managed macOS app without compiling, even after removing `target`. |
 | `smart-build --adopt` | One-time migration of a signed same-ID, same-executable app with no receipt. Retain the old app at the printed backup path. |
 | `smart-build --force` | Reassemble a managed app, retaining Cargo's cache. |
 
@@ -91,6 +92,14 @@ project-wide check. An explicit `--check --installed` checks only the declared
 inputs and that exact app, reporting intermediate problems separately.
 Cargo-only and SwiftPM builds still require their recorded final products.
 
+For a private repack, `--stage --from-installed` requires the same declared
+inputs, including any configured Git revision and signing identity. Smart Build
+checks the installation against its receipt, matches copied components before
+signing, runs the configured self-test and checks the installation again.
+If the evidence is missing or has changed, it stops. Use a normal build to
+compile changed sources. The staged copy cannot replace an installation or
+populate Cargo's cache.
+
 For automation, `--plan`, `--status` and `--check` accept `--json`. Read the
 single schema 1 object on stdout. Human diagnostics on stderr can include
 local paths. Use `--check` as a gate. It exits successfully only for
@@ -116,7 +125,12 @@ Older receipts have no recorded origin. Worktree counts cover changed inputs
 and unrelated tracked changes. A matching Git revision alone cannot establish
 an identical build. `--plan` shows affected products when previously recorded
 Cargo dependency lists link them to changed inputs. Missing evidence leaves
-the rebuild decision with Cargo.
+the rebuild decision with Cargo. The plan distinguishes changes to build
+scripts, manifests, dependency locks and compiler flags. Set values of
+`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `RUSTC`,
+`RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` contribute hashes to Rust inputs.
+Declare project-specific settings in `env_inputs`. A change in the reported
+Cargo or rustc version is advisory. It does not invalidate an installed app.
 
 A long build reports elapsed and quiet time every 15 seconds without a new
 event. It never stops a compiler purely for being quiet. For automation, use
@@ -124,6 +138,10 @@ event. It never stops a compiler purely for being quiet. For automation, use
 event precedes independent verification. Check the final event and exit code.
 The local attempt record also keeps the most recent 30 successful build
 timings and component counts, excluding staging and unchanged apps.
+`--status` compares the latest duration with the previous median and shows
+the Cargo share and phase medians. Missing timings are excluded. The last
+attempt records the active phase and reports each verified Cargo product as
+`built`, `reused` or `installed`.
 
 ## When Cargo reports a cache hit
 
@@ -133,6 +151,12 @@ when you restore a source file with the old modification time. Each fingerprint
 covers the declared inputs listed in that target's Cargo `.d` file. This check
 requires a baseline and dependency data. A separate Cargo invocation can also
 replace the executable.
+
+Executable verification is saved before starting a separate cdylib build.
+If that step fails, fix the library and rerun the same command. Cargo checks
+freshness again and Smart Build validates the products before packaging.
+This checkpoint cannot authorize publication.
+
 Set `CARGO_TARGET_DIR` (or the recipe’s explicit `target_dir`) to a fresh directory and rebuild there
 to avoid deleting any shared cache. When developing this CLI, run
 `smart-build` before `cargo install --locked --path .` so the local build

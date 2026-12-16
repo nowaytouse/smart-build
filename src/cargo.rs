@@ -288,6 +288,36 @@ pub fn build(
 ) -> Result<Products> {
     let mut products = Products::default();
     let mut cached = Vec::new();
+    // Commit each verified Cargo step independently. A later cdylib failure
+    // must not leave stale cache evidence for freshly rebuilt executables.
+    let cache = Path::new(STATE).join("cargo.json");
+    let mut record =
+        |files: Hashes, library: bool, cached: &[PathBuf], attempt: &mut Attempt| -> Result<()> {
+            attempt.phase("verification");
+            let known = check_reuse(&cache, old, inputs, &files, cached, consumers)
+                .context(Blocked("cargo_reuse"))?;
+            let target = if cfg.app.is_some() {
+                image::HOST.to_owned()
+            } else {
+                image::cargo_target(opts.target.as_deref())?
+            };
+            for path in files.keys() {
+                image::verify(path, &target, library)?;
+            }
+            persist(&cache, &known)?;
+            for path in files.keys() {
+                attempt.cargo_product(
+                    path,
+                    if cached.contains(path) {
+                        "reused"
+                    } else {
+                        "built"
+                    },
+                );
+            }
+            outputs.extend(files);
+            Ok(())
+        };
     if cfg.cargo_bins() {
         let mut cmd = Command::new("cargo");
         cmd.arg("build");
@@ -318,8 +348,16 @@ pub fn build(
             !products.bins.is_empty() && cfg.bins.iter().all(|b| products.bins.contains_key(b)),
             "missing binary targets"
         );
+        record(
+            snapshot(products.paths().cloned())?,
+            false,
+            &cached,
+            attempt,
+        )?;
     }
     if let Some(package) = &cfg.cdylib {
+        cached.clear();
+        attempt.phase("cargo_library");
         collect(
             Command::new("cargo").args([
                 "rustc",
@@ -336,32 +374,12 @@ pub fn build(
             &mut cached,
             &attempt.events,
         )?;
-        ensure!(
-            products.library.is_some(),
-            "Cargo produced no cdylib for {package}"
-        );
+        let lib = products
+            .library
+            .as_ref()
+            .with_context(|| format!("Cargo produced no cdylib for {package}"))?;
+        record(snapshot([lib.clone()])?, true, &cached, attempt)?;
+        compare_files(&*outputs)?;
     }
-    if products.paths().next().is_none() {
-        return Ok(products);
-    }
-    attempt.data.built = products.paths().count() - cached.len();
-    attempt.phase("verification");
-    let cache = Path::new(STATE).join("cargo.json");
-    outputs.extend(snapshot(products.paths().cloned())?);
-    let known = check_reuse(&cache, old, inputs, outputs, &cached, consumers)
-        .context(Blocked("cargo_reuse"))?;
-    let target = if cfg.app.is_some() {
-        image::HOST.to_owned()
-    } else {
-        image::cargo_target(opts.target.as_deref())?
-    };
-    for binary in products.bins.values() {
-        image::verify(binary, &target, false)?;
-    }
-    if let Some(lib) = &products.library {
-        image::verify(lib, &target, true)?;
-    }
-    attempt.data.reused = cached.len();
-    persist(&cache, &known)?;
     Ok(products)
 }

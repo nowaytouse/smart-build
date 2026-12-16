@@ -18,6 +18,8 @@ pub struct Summary {
     pub phase: String,
     pub built: usize,
     pub reused: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cargo_products: BTreeMap<String, String>,
     pub self_test_passed: Option<bool>,
     pub phase_ms: BTreeMap<String, u64>,
     pub input_changes: BTreeMap<String, usize>,
@@ -29,8 +31,84 @@ pub struct Summary {
 struct Sample {
     elapsed_ms: u64,
     cargo_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    phase_ms: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    input_changes: BTreeMap<String, usize>,
     built: usize,
     reused: usize,
+}
+
+#[derive(Serialize)]
+struct History {
+    sample_count: usize,
+    median_ms: u64,
+    median_phase_ms: BTreeMap<String, u64>,
+    latest_delta_ms: Option<i128>,
+    latest_cargo_percent: Option<f64>,
+}
+
+fn median(mut times: Vec<u64>) -> u64 {
+    times.sort_unstable();
+    let n = times.len();
+    times[n / 2].midpoint(times[(n - 1) / 2])
+}
+
+fn history(samples: &[Sample]) -> Option<History> {
+    let (latest, prior) = samples.split_first()?;
+    let mut phases = BTreeMap::<String, Vec<u64>>::new();
+    for sample in samples {
+        // Older receipts only retained the aggregate Cargo time.
+        if sample.cargo_ms > 0 || sample.phase_ms.contains_key("cargo") {
+            phases
+                .entry("cargo".into())
+                .or_default()
+                .push(sample.cargo_ms);
+        }
+        for (phase, &ms) in &sample.phase_ms {
+            if phase != "cargo" && phase != "cargo_library" {
+                phases.entry(phase.clone()).or_default().push(ms);
+            }
+        }
+    }
+    Some(History {
+        sample_count: samples.len(),
+        median_ms: median(samples.iter().map(|s| s.elapsed_ms).collect()),
+        median_phase_ms: phases.into_iter().map(|(k, v)| (k, median(v))).collect(),
+        latest_delta_ms: (!prior.is_empty()).then(|| {
+            i128::from(latest.elapsed_ms)
+                - i128::from(median(prior.iter().map(|s| s.elapsed_ms).collect()))
+        }),
+        latest_cargo_percent: if latest.elapsed_ms != 0
+            && (latest.cargo_ms > 0 || latest.phase_ms.contains_key("cargo"))
+        {
+            Some(latest.cargo_ms as f64 * 100.0 / latest.elapsed_ms as f64)
+        } else {
+            None
+        },
+    })
+}
+
+#[test]
+fn history_combines_cargo_steps_without_inventing_missing_timings() {
+    let mut summary = Summary {
+        outcome: "deployed".into(),
+        phase_ms: [
+            ("cargo".into(), 3),
+            ("cargo_library".into(), 5),
+            ("signing".into(), 2),
+        ]
+        .into(),
+        samples: serde_json::from_str(r#"[{"elapsed_ms":20,"cargo_ms":16,"built":2,"reused":0}]"#)
+            .unwrap(),
+        ..Summary::default()
+    };
+    summary.record();
+    let stats = history(&summary.samples).unwrap();
+    assert_eq!(stats.median_phase_ms["cargo"], 12);
+    assert_eq!(stats.median_phase_ms["signing"], 2);
+    assert_eq!(stats.latest_delta_ms, Some(-10));
+    assert_eq!(stats.latest_cargo_percent, Some(80.0));
 }
 
 impl Summary {
@@ -47,7 +125,12 @@ impl Summary {
             0,
             Sample {
                 elapsed_ms: self.phase_ms.values().sum(),
-                cargo_ms: self.phase_ms.get("cargo").copied().unwrap_or_default(),
+                cargo_ms: ["cargo", "cargo_library"]
+                    .iter()
+                    .filter_map(|k| self.phase_ms.get(*k))
+                    .sum(),
+                phase_ms: self.phase_ms.clone(),
+                input_changes: self.input_changes.clone(),
                 built: self.built,
                 reused: self.reused,
             },
@@ -56,21 +139,39 @@ impl Summary {
 }
 
 pub struct Attempt {
+    file: PathBuf,
     pub data: Summary,
     since: Instant,
     pub events: progress::Events,
 }
 
 impl Attempt {
-    pub fn phase(&mut self, next: &str) {
-        if next != self.data.phase {
-            let _ = self.events.send(("phase", next.to_owned()));
+    pub fn cargo_product(&mut self, path: &Path, source: &str) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        self.data
+            .cargo_products
+            .insert(name.into_owned(), source.into());
+        if source == "built" {
+            self.data.built += 1;
+        } else {
+            self.data.reused += 1;
         }
+    }
+
+    pub fn phase(&mut self, next: &str) {
         let now = Instant::now();
         let old = std::mem::replace(&mut self.data.phase, next.to_owned());
+        let changed = old != next;
         *self.data.phase_ms.entry(old).or_default() +=
             now.duration_since(self.since).as_millis() as u64;
         self.since = now;
+        if changed {
+            // A crash must leave a useful phase, never a successful delivery claim.
+            if let Err(error) = persist(&self.file, &self.data) {
+                eprintln!("Warning: could not record current build phase: {error}");
+            }
+            let _ = self.events.send(("phase", next.to_owned()));
+        }
     }
 
     pub fn run(
@@ -82,6 +183,7 @@ impl Attempt {
         let file = receipt.with_extension("last.json");
         let _ = events.send(("phase", "build".into()));
         let mut attempt = Self {
+            file: file.clone(),
             events,
             data: Summary {
                 samples: Summary::load(&file).map(|s| s.samples).unwrap_or_default(),
@@ -133,9 +235,13 @@ pub fn changes(old: Option<&Receipt>, new: &Hashes, verbose: bool) -> BTreeMap<S
             "<swift-toolchain>" | "<macos-target>" => "toolchain",
             s if s.starts_with("<swift-") => "swift_components",
             s if s.starts_with("<env:") => "environment",
-            s if s.ends_with(".rs") || s.ends_with("Cargo.toml") || s.ends_with("Cargo.lock") => {
-                "rust"
+            _ if path.ends_with("build.rs") => "build_script",
+            _ if path.ends_with("Cargo.lock") => "dependency_lock",
+            _ if path.ends_with("Cargo.toml") => "manifest",
+            _ if path.ends_with("rust-toolchain.toml") || path.ends_with("rust-toolchain") => {
+                "toolchain"
             }
+            s if s.ends_with(".rs") => "rust",
             s if s.ends_with(".swift") => "swift",
             _ => "other_files",
         };
@@ -226,6 +332,9 @@ pub fn inspect(
 ) -> Result<bool> {
     let worktree = provenance::Worktree::read(inputs, config);
     let origin = old.and_then(|r| r.origin.as_ref());
+    let tools = origin
+        .filter(|_| opts.plan)
+        .and_then(provenance::Origin::toolchain_changes);
     let changes = changes(old, inputs, !opts.json);
     let mut affected = BTreeMap::<&str, usize>::new();
     if let Some(r) = old {
@@ -293,6 +402,7 @@ pub fn inspect(
                 "plan": opts.plan.then(|| serde_json::json!({
                     "cargo_bins":cfg.cargo_bins(), "cdylib":cfg.cdylib.is_some(),
                     "managed_app":cfg.app.is_some(),
+                    "changed_rust_tools":tools,
                     "swift_host":cfg.app.as_ref().is_some_and(|a| !a.swift.is_empty()),
                     "self_test_configured":cfg.app.as_ref().is_some_and(|a| !a.self_test.is_empty()),
                     "jobs": cfg.jobs
@@ -305,7 +415,7 @@ pub fn inspect(
                 "artifacts":products, "bundle_files_verified":bundle_files,
                 "bundle_verified": bundle.as_ref().map(Result::is_ok),
                 "bundle_issue": bundle.as_ref().and_then(|r|r.as_ref().err()).and_then(|e|e.downcast_ref::<inspection::Issue>()),
-                "installed_revision":installed, "runtime":process, "last_attempt":last, "recent_builds":samples
+                "installed_revision":installed, "runtime":process, "last_attempt":last, "recent_builds":samples, "history":history(&samples)
             })
         );
     } else {
@@ -327,6 +437,12 @@ pub fn inspect(
         }
         if opts.plan {
             describe(cfg, opts, old)?;
+            if let Some(tools) = tools.filter(|names| !names.is_empty()) {
+                println!(
+                    "Tool versions changed since the last build: {}",
+                    tools.join(", ")
+                );
+            }
             if !affected.is_empty() {
                 println!(
                     "Changed dependencies per product from the last Cargo build (Cargo decides what to rebuild):"
@@ -363,20 +479,43 @@ pub fn inspect(
             if let Some(activity) = process {
                 println!("Bundle processes: {activity} (loaded version not established)");
             }
-            if samples.len() > 1 {
-                let mut times: Vec<_> = samples.iter().map(|s| s.elapsed_ms).collect();
-                times.sort_unstable();
-                let n = times.len();
-                let median = times[n / 2].midpoint(times[(n - 1) / 2]);
+            if let Some(stats) = history(&samples) {
                 println!(
-                    "Last {n} successful builds: median {median} ms (excluding staged and unchanged apps)."
+                    "Last {} successful builds: median {} ms (excluding staged and unchanged apps).",
+                    stats.sample_count, stats.median_ms
                 );
+                if let Some(delta) = stats.latest_delta_ms {
+                    println!("  Latest vs prior median: {delta:+} ms");
+                }
+                if let Some(share) = stats.latest_cargo_percent {
+                    println!("  Cargo share of latest successful build: {share:.1}%");
+                }
+                for (name, ms) in stats.median_phase_ms {
+                    if ms > 0 {
+                        println!("  Median {name}: {ms} ms");
+                    }
+                }
             }
             if let Some(summary) = last {
                 println!(
                     "Last attempt: {} at {}. Components built: {}, reused: {}.",
                     summary.outcome, summary.phase, summary.built, summary.reused
                 );
+                for action in ["built", "reused", "installed"] {
+                    let names: Vec<_> = summary
+                        .cargo_products
+                        .iter()
+                        .filter_map(|(name, state)| (state == action).then_some(name.as_str()))
+                        .collect();
+                    if !names.is_empty() {
+                        println!("  Rust products ({action}): {}", names.join(", "));
+                    }
+                }
+                if summary.outcome == "unfinished" {
+                    println!(
+                        "Build interrupted. Run a normal build to recheck the last completed work."
+                    );
+                }
                 if summary.reason.as_deref() == Some("cargo_reuse") {
                     println!(
                         "Could not confirm a Cargo cache hit. Retry with a fresh target directory."

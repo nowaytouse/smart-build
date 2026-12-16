@@ -153,15 +153,85 @@ fn check_image(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+fn worker_path(a: &Bundle, contents: &Path, name: &str) -> PathBuf {
+    let dir = if a.macos.workers_in_resources {
+        "Resources"
+    } else {
+        "MacOS"
+    };
+    let filename = a.macos.worker_names.get(name).map_or(name, String::as_str);
+    contents.join(dir).join(filename)
+}
+
+/// Staging only. Never put a signed executable into Cargo's target directory.
+pub fn installed_products(
+    cfg: &Recipe,
+    old: Option<&Receipt>,
+    inputs: &Hashes,
+    attempt: &mut Attempt,
+) -> Result<cargo::Products> {
+    let a = cfg.app.as_ref().context("expected a managed app")?;
+    let old = old.context("no installed build receipt")?;
+    ensure!(
+        old.inputs == *inputs,
+        "inputs changed since installation. Run a normal build first"
+    );
+    attempt.phase("installed_verification");
+    let dest = a.destination();
+    verify_at(a, old, &dest)?;
+    let contents = dest.join("Contents");
+    let mut products = cargo::Products::default();
+    for name in &cfg.bins {
+        let path = if a.swift.is_empty() && (cfg.bins.len() == 1 || name == a.executable()) {
+            contents.join("MacOS").join(a.executable())
+        } else {
+            worker_path(a, &contents, name)
+        };
+        check_executable(&path)?;
+        image::verify(&path, image::HOST, false)?;
+        products.bins.insert(name.clone(), path);
+    }
+    if cfg.cdylib.is_some() {
+        let dir = contents.join("Frameworks");
+        let mut libs = old
+            .outputs
+            .keys()
+            .filter(|p| p.parent() == Some(&dir) && p.extension().is_some_and(|e| e == "dylib"));
+        let lib = libs.next().context("missing installed cdylib")?;
+        ensure!(libs.next().is_none(), "ambiguous installed cdylib");
+        image::verify(lib, image::HOST, true)?;
+        products.library = Some(lib.clone());
+    }
+    for path in products.paths() {
+        attempt.cargo_product(path, "installed");
+    }
+    println!("Reusing installed components from {}", dest.display());
+    Ok(products)
+}
+
+// Check the bytes actually copied before signing or running the private candidate.
+fn copy_binary(src: &Path, dest: &Path, installed: Option<&Receipt>) -> Result<()> {
+    fs::copy(src, dest)?;
+    if let Some(old) = installed {
+        ensure!(
+            old.outputs.get(src) == Some(&hash_file(dest)?),
+            "installed component changed during reuse: {}",
+            src.display()
+        );
+    }
+    Ok(())
+}
+
 fn install_binary(
     a: &Bundle,
+    installed: Option<&Receipt>,
     src: &Path,
     dest: &Path,
     entitled: bool,
     attempt: &mut Attempt,
 ) -> Result<()> {
     ensure!(!dest.try_exists()?, "duplicate binary: {}", dest.display());
-    fs::copy(src, dest)?;
+    copy_binary(src, dest, installed)?;
     attempt.phase("signing");
     a.macos.sign(dest, entitled)?;
     attempt.phase("verification");
@@ -237,6 +307,7 @@ fn test(a: &Bundle, staged: &Path, host: &Path) -> Result<()> {
 fn assemble(
     a: &Bundle,
     products: &cargo::Products,
+    installed: Option<&Receipt>,
     staged: &Path,
     attempt: &mut Attempt,
     mut prepare: impl FnMut(Option<&native::Helper>, &Path, &mut Attempt) -> Result<()>,
@@ -260,31 +331,32 @@ fn assemble(
                 .get_key_value(a.executable())
                 .context("missing named Rust host")?
         };
-        fs::copy(source, &host)?;
+        copy_binary(source, &host, installed)?;
         Some((name, source))
     } else {
         prepare(None, &host, attempt)?;
         None
     };
-    let location = if mac.workers_in_resources {
-        &resources
-    } else {
-        &macos
-    };
     for (name, path) in &products.bins {
         if rust_host.is_some_and(|(bin, _)| bin == name) {
             continue;
         }
-        let filename = mac.worker_names.get(name).unwrap_or(name);
-        install_binary(a, path, &location.join(filename), true, attempt)?;
+        install_binary(
+            a,
+            installed,
+            path,
+            &worker_path(a, &contents, name),
+            true,
+            attempt,
+        )?;
     }
     if let Some(path) = &products.library {
         let name = path.file_name().context("invalid cdylib name")?;
         let frameworks = contents.join("Frameworks");
         fs::create_dir(&frameworks)?;
-        install_binary(a, path, &frameworks.join(name), false, attempt)?;
+        install_binary(a, installed, path, &frameworks.join(name), false, attempt)?;
         if mac.library_in_resources {
-            install_binary(a, path, &resources.join(name), false, attempt)?;
+            install_binary(a, installed, path, &resources.join(name), false, attempt)?;
         }
     }
     for p in &a.resources {
@@ -400,7 +472,7 @@ pub fn deploy(
             let checkpoint = checkpoint::Checkpoint::new(&a.name, &key);
             let source = dest.join(target.strip_prefix(&staged)?);
             let prior = old.filter(|r| {
-                existing
+                (existing || opts.from_installed)
                     && r.inputs.get(Path::new(&key)) == Some(stamp)
                     && r.executables.contains(&source)
             });
@@ -416,12 +488,12 @@ pub fn deploy(
                     .context("missing Swift binary name")?
                     .to_string_lossy()
             );
+            ensure!(
+                !opts.from_installed || prior.is_some(),
+                "installed Swift component is unproven: {name}"
+            );
             if let Some(old) = prior {
-                fs::copy(&source, target)?;
-                ensure!(
-                    old.outputs.get(&source) == Some(&hash_file(target)?),
-                    "Swift executable changed during reuse"
-                );
+                copy_binary(&source, target, Some(old))?;
                 let _ = attempt.events.send(("swift_reused", name.into()));
                 println!("cached: Swift {name}");
                 attempt.data.reused += 1;
@@ -444,7 +516,14 @@ pub fn deploy(
             Ok(())
         };
     attempt.phase("packaging");
-    assemble(a, products, &staged, attempt, prepare)?;
+    assemble(
+        a,
+        products,
+        old.filter(|_| opts.from_installed),
+        &staged,
+        attempt,
+        prepare,
+    )?;
     attempt.phase("verification");
     let expected = relocated(&staged, &dest)?;
     current()?;

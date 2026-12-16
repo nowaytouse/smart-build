@@ -78,6 +78,9 @@ struct Options {
     /// Build a verified candidate in private staging without publishing it
     #[arg(long)]
     stage: bool,
+    /// Repackage verified installed components in private staging without compiling
+    #[arg(long, requires = "stage")]
+    from_installed: bool,
     /// Replace a verified same-ID legacy app once, preserving its previous bundle
     #[arg(long)]
     adopt: bool,
@@ -321,6 +324,7 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
             "crates",
             "build.rs",
             ".cargo",
+            "rust-toolchain",
             "rust-toolchain.toml",
         ] {
             if Path::new(p).try_exists()? {
@@ -353,7 +357,24 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
     if let Some(pin) = project_pin()? {
         hashes.insert("<builder>".into(), pin);
     }
-    for key in &cfg.env_inputs {
+    // Compiler flags can change the executable with no edit to a source file.
+    // Unset defaults stay absent so earlier matching receipts remain readable.
+    let compiler_env = [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        "RUSTC",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+    ]
+    .into_iter()
+    .filter(|key| (cfg.cargo_bins() || cfg.cdylib.is_some()) && std::env::var_os(key).is_some());
+    for key in cfg
+        .env_inputs
+        .iter()
+        .map(String::as_str)
+        .chain(compiler_env)
+    {
         ensure!(
             !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
             "invalid environment input"
@@ -636,20 +657,27 @@ fn execute(opts: &Options) -> Result<bool> {
                     outputs.extend(snapshot([e.bundle.clone()])?);
                 }
             } else {
-                if cfg.cargo_bins() || cfg.cdylib.is_some() {
-                    attempt.phase("cargo");
-                }
-                let artifacts = cargo::build(
-                    &cfg,
-                    opts,
-                    previous.as_ref(),
-                    &before,
-                    &mut outputs,
-                    &mut consumers,
-                    attempt,
-                )?;
+                let artifacts = if opts.from_installed {
+                    #[cfg(not(target_os = "macos"))]
+                    anyhow::bail!("installed components require macOS");
+                    #[cfg(target_os = "macos")]
+                    app::installed_products(&cfg, previous.as_ref(), &before, attempt)?
+                } else {
+                    if cfg.cargo_bins() || cfg.cdylib.is_some() {
+                        attempt.phase("cargo");
+                    }
+                    cargo::build(
+                        &cfg,
+                        opts,
+                        previous.as_ref(),
+                        &before,
+                        &mut outputs,
+                        &mut consumers,
+                        attempt,
+                    )?
+                };
                 attempt.phase("verification");
-                if !artifacts.bins.is_empty() {
+                if !opts.from_installed && !artifacts.bins.is_empty() {
                     println!("Cargo executables: {}", artifacts.bins.len());
                 }
                 if let Some(a) = &cfg.app {
@@ -662,6 +690,13 @@ fn execute(opts: &Options) -> Result<bool> {
                                 inputs(&cfg, &config)? == before,
                                 "inputs changed during build"
                             );
+                            if opts.from_installed {
+                                app::verify_at(
+                                    a,
+                                    previous.as_ref().context("missing receipt")?,
+                                    &a.destination(),
+                                )?;
+                            }
                             compare_files(&outputs)
                         };
                         return app::deploy(

@@ -119,6 +119,9 @@ fn read_only_reports_keep_attempts_separate_and_respect_writer_lock() {
     assert_eq!(failed["last_attempt"]["phase"], "cargo");
     assert_eq!(failed["recent_builds"].as_array().unwrap().len(), 2);
     assert_eq!(failed["recent_builds"][0]["reused"], 1);
+    assert_eq!(failed["history"]["sample_count"], 2);
+    assert!(failed["history"]["median_phase_ms"]["cargo"].is_number());
+    assert!(failed["history"]["latest_delta_ms"].is_number());
     assert_eq!(failed["input_changes"]["rust"], 1);
     assert_eq!(failed["artifacts_verified"], true);
     cli(root, &["--verify"], true);
@@ -259,13 +262,59 @@ fn changing_one_bin_keeps_the_other_bin_reusable() {
     let helper = format!("helper{}", std::env::consts::EXE_SUFFIX);
     assert_eq!(
         plan["changed_dependencies_by_product"],
-        serde_json::json!({helper:1})
+        serde_json::json!({(helper.as_str()):1})
     );
     cli(root, &[], true);
     let status = report(root, &["--check"], true);
     assert_eq!(status["last_attempt"]["input_changes"]["rust"], 1);
     assert_eq!(status["last_attempt"]["built"], 1);
     assert_eq!(status["last_attempt"]["reused"], 1);
+    let worker = format!("worker{}", std::env::consts::EXE_SUFFIX);
+    assert_eq!(status["last_attempt"]["cargo_products"][&helper], "built");
+    assert_eq!(status["last_attempt"]["cargo_products"][&worker], "reused");
+}
+
+#[test]
+fn running_build_records_an_unfinished_phase() {
+    let tmp = project();
+    fs::write(
+        tmp.path().join("build.rs"),
+        r#"fn main() {
+            let state = std::fs::read_to_string(".smart-build/receipt.last.json").unwrap();
+            assert!(state.contains("\"phase\": \"cargo\""));
+            assert!(state.contains("\"outcome\": \"unfinished\""));
+        }"#,
+    )
+    .unwrap();
+    cli(tmp.path(), &[], true);
+}
+
+#[test]
+fn plan_separates_flags_build_scripts_and_compiler_drift() {
+    let tmp = project();
+    let root = tmp.path();
+    cli(root, &[], true);
+    let file = root.join(".smart-build/receipt.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    saved["origin"]["rustc"] = "other rustc".into();
+    fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    fs::write(root.join("build.rs"), "fn main() {}").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_smart-build"))
+        .current_dir(root)
+        .args(["--plan", "--json"])
+        .env("RUSTFLAGS", "--cfg=private_marker")
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("private_marker"));
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(plan["input_changes"]["environment"], 1);
+    assert_eq!(plan["input_changes"]["build_script"], 1);
+    assert_eq!(
+        plan["plan"]["changed_rust_tools"],
+        serde_json::json!(["rustc"])
+    );
 }
 
 #[test]
@@ -358,8 +407,28 @@ fn installed_delivery_survives_evicted_build_products() {
         assert!(j["bundle_files_verified"].as_u64().unwrap() > 1);
     }
     assert!(!root.join("target").exists());
+    let stage = ["--stage", "--from-installed"];
+    let receipt = root.join(".smart-build/app-Sample.json");
+    let previous = fs::read(&receipt).unwrap();
+    let log = cli(root, &stage, true);
+    assert!(
+        log.contains("Verified candidate") && log.contains("Reusing installed"),
+        "{log}"
+    );
+    assert_eq!(fs::read(&receipt).unwrap(), previous);
+    let staged = report(root, &check, true);
+    assert_eq!(staged["last_attempt"]["reused"], 2);
+    assert_eq!(
+        staged["last_attempt"]["cargo_products"]["worker"],
+        "installed"
+    );
+    assert_eq!(staged["last_attempt"]["built"], 0);
+    assert!(!root.join("target").exists());
+    cli(root, &["--from-installed"], false);
     fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+    assert!(cli(root, &stage, false).contains("inputs changed"));
     assert_eq!(report(root, &check, false)["status"], "inputs_changed");
+    fs::write(root.join("src/main.rs"), r#"fn main(){println!("one");}"#).unwrap();
     fs::remove_file(root.join("Sample.app/Contents/MacOS/worker")).unwrap();
     assert_eq!(report(root, &check, false)["status"], "delivery_mismatch");
     assert_eq!(
@@ -367,6 +436,8 @@ fn installed_delivery_survives_evicted_build_products() {
         "missing"
     );
     assert!(cli(root, &check, false).contains("worker"));
+    assert!(cli(root, &stage, false).contains("worker"));
+    assert_eq!(fs::read(&receipt).unwrap(), previous);
 }
 
 #[test]
@@ -458,6 +529,45 @@ fn builder_minimum_allows_compatible_releases_without_a_git_pin() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn completed_bins_survive_a_later_cdylib_failure() {
+    let tmp = project();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("helper/src")).unwrap();
+    let lib = root.join("helper/src/lib.rs");
+    fs::write(&lib, "pub fn value() -> u8 { 1 }").unwrap();
+    fs::write(
+        root.join("helper/Cargo.toml"),
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'",
+    )
+    .unwrap();
+    fs::write(root.join("Cargo.toml"), "[package]\nname='worker'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['helper']").unwrap();
+    fs::write(root.join("SmartBuild.toml"), "bins=['worker']\npackages=['worker']\ncdylib='helper'\n[app]\nname='Demo'\nidentifier='org.example.Demo'\n[app.macos]\nlibrary_in_resources=true").unwrap();
+    assert!(
+        Command::new("cargo")
+            .current_dir(root)
+            .args(["generate-lockfile", "--offline"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    cli(root, &[], true);
+    let receipt = root.join(".smart-build/app-Demo.json");
+    let prior = fs::read(&receipt).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() { println!(\"two\"); }").unwrap();
+    fs::write(&lib, "compile_error!(\"fixture\");").unwrap();
+    assert!(cli(root, &[], false).contains("fixture"));
+    let failed = report(root, &["--status"], true);
+    assert_eq!(failed["last_attempt"]["phase"], "cargo_library");
+    assert_eq!(failed["last_attempt"]["cargo_products"]["worker"], "built");
+    assert_eq!(fs::read(&receipt).unwrap(), prior);
+    fs::write(&lib, "pub fn value() -> u8 { 2 }").unwrap();
+    assert!(cli(root, &[], true).contains("cached: worker"));
+    cli(root, &["--check"], true);
+    cli(root, &["--stage", "--from-installed"], true);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn mixed_app_rejects_failed_self_test_and_unmanaged_changes() {
     let tmp = project();
     let root = tmp.path();
@@ -472,6 +582,8 @@ fn mixed_app_rejects_failed_self_test_and_unmanaged_changes() {
     cli(root, &[], true);
     cli(root, &["--check"], true);
     assert!(app.join("Contents/MacOS/worker").exists());
+    let staged = cli(root, &["--stage", "--from-installed"], true);
+    assert!(staged.contains("cached: Swift host") && staged.contains("Running Demo self-test"));
     assert!(cli(root, &[], true).contains("App unchanged"));
     fs::write(root.join("src/main.rs"), "fn main(){println!(\"123\");}").unwrap();
     assert!(cli(root, &[], true).contains("cached: Swift host"));
