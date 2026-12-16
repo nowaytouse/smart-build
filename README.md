@@ -51,6 +51,7 @@ Cargo.lock first. Cargo controls compilation and dependency freshness.
 | `smart-build --verify-binary <file> --target <triple>` | Inspect a native executable without running it, including each slice of a universal Mac binary. |
 | `smart-build --debug` | Build Cargo binaries with the dev profile. Each profile and target has a separate receipt. |
 | `smart-build --plan` | Show input changes, output drift and the configured build steps without compiling or deploying. |
+| `smart-build --versions` | Show the running CLI, the first match on the absolute PATH entries and Cargo records for other installations. |
 | `smart-build --status` | Compare the current files with the successful receipt and show the latest attempt, phase times and reuse counts. |
 | `smart-build --check --installed <path>` | Check a specific copy of a managed app, such as the one in Applications. Also works with `--status` or `--verify`. |
 | `smart-build` | Build, then write a local receipt only after success. |
@@ -60,7 +61,7 @@ Cargo.lock first. Cargo controls compilation and dependency freshness.
 | `smart-build -j 3` | Limit Cargo, SwiftPM and swiftc workers for this build, overriding the recipe's job count. |
 | `smart-build --stage` | Build and test a private candidate. Keep it for inspection without updating the installed app or its receipt. |
 | `smart-build --stage --from-installed` | Repackage a verified managed macOS app without compiling, even after removing `target`. |
-| `smart-build --stage --from-installed=rust` | Keep verified Rust products while refreshing Swift or resources in a private preview. |
+| `smart-build --stage --from-installed=rust` | Refresh Swift, resources or individual Rust binaries in a private preview. Keep verified independent products. |
 | `smart-build --cache` | Show logical bytes in a managed app’s local build state and mark verified previews. |
 | `smart-build --prune-staged candidate-ABC123` | Delete one verified, idle preview by its exact directory name. |
 | `smart-build --adopt` | One-time migration of a signed same-ID, same-executable app with no receipt. Retain the old app at the printed backup path. |
@@ -103,12 +104,37 @@ If the evidence is missing or has changed, it stops. Use a normal build to
 compile changed sources. The staged copy cannot replace an installation or
 populate Cargo's cache.
 
-With a receipt from 0.8 or newer, `--stage --from-installed=rust` also accepts
-isolated edits to Swift sources and packaged resources. Declare Rust inputs
-explicitly, including Cargo.toml and Cargo.lock. Each product needs recorded
-Cargo dependency evidence. A resource read by Rust, changed compiler or SDK,
-changed declared environment, or a changed configured Git revision requires a
-normal build. `--plan` reports Rust tool and SDK drift when evidence exists.
+With a receipt from 0.8 or newer, `--stage --from-installed=rust` accepts
+isolated edits to Swift sources, resources and existing Rust files under a
+crate's `src`. Declare all build inputs explicitly, including Cargo.toml,
+Cargo.lock, build scripts and environment inputs. Smart Build checks Cargo's
+target declarations, toolchain, SDK and dependency fingerprints. A changed
+Rust file must belong to exactly one binary. Cargo builds those binaries,
+and at least one independent Rust product must remain. Shared Rust edits,
+added files, missing evidence or a changed build configuration require a normal
+build. The strict `--from-installed` form still rejects any changed input.
+
+To use this selection automatically on a normal build after removing Cargo
+outputs, opt in at the workspace root in `Cargo.toml` and build once.
+
+```toml
+[workspace.metadata.smart-build]
+reuse-after-clean = true
+bundle-only-revision = true
+```
+
+Set the second key only if the Git revision is used exclusively for bundle
+stamps. Omit it if a compiler or build script embeds the revision. When proof
+is insufficient, normal builds return to Cargo. Repacking verifies the signed
+installation, checks each copy and reruns the configured self-test before
+publication. Signed copies never populate Cargo's target directory. Use
+`--force` to go through Cargo even when installed reuse would be available.
+
+`--versions` never executes a discovered binary or changes PATH. It checks
+absolute PATH entries, Cargo's bin directory and
+`~/.local/share/<lowercase project directory>/build-tools/bin`. A Cargo
+install record may be stale. Run the intended executable with `--version`
+to confirm the exact revision.
 
 Use `--cache` to list local state sizes before running `--prune-staged`.
 Only explicit previews created by 0.8 or newer qualify. The command checks
@@ -160,6 +186,14 @@ is absent. Phase medians use that type and exclude missing timings. JSON
 retains the aggregate median and adds `history.groups` and `latest_kind`. The last
 attempt records the active phase and reports each verified Cargo product as
 `built`, `reused` or `installed`.
+
+For a known input change, `--plan --json` reports `plan.estimate` when at
+least two successes match the change categories and counts and agree on
+build type and component counts. Ordinary builds show that median at startup,
+with remaining time on heartbeats and `remaining_ms` in the event stream.
+A missing estimate, an overrun or a completed build has no countdown.
+Publication retries and unexpected compilation on a reuse-only estimate
+withdraw the prediction. Timings never authorize reuse or stop a build.
 
 ## When Cargo reports a cache hit
 

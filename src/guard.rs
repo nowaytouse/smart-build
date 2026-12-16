@@ -274,8 +274,13 @@ pub fn idle(path: &Path, app: &Bundle) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // An overlapping spawn can briefly inherit the open file before close-on-exec.
+    static SPAWN_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn compiler_slot_is_released_between_commands() -> Result<()> {
+        let _guard = SPAWN_GUARD.lock().unwrap();
         let home = tempfile::tempdir()?;
         let cfg = Coordination {
             lock_directory: "build/parallelism".into(),
@@ -314,6 +319,7 @@ mod tests {
 
     #[test]
     fn detached_writer_blocks_another_process() -> Result<()> {
+        let _guard = SPAWN_GUARD.lock().unwrap();
         const CHILD: &str = "SMART_BUILD_TEST_LOCK_HOME";
         let cfg = Coordination {
             lock_directory: "app/locks".into(),

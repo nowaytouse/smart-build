@@ -1,8 +1,7 @@
 use super::*;
 
-// Let Cargo resolve member globs and custom target locations. No dependency
-// resolution, build scripts or lockfile writes during a read-only inspection.
-pub fn workspace_inputs(paths: &mut Vec<PathBuf>) -> Result<()> {
+// Resolve target roots without executing build scripts or writing a lockfile.
+pub fn metadata() -> Result<serde_json::Value> {
     let data = Command::new("cargo")
         .args(["metadata", "--format-version", "1", "--no-deps", "--frozen"])
         .output()?;
@@ -11,7 +10,11 @@ pub fn workspace_inputs(paths: &mut Vec<PathBuf>) -> Result<()> {
         "cannot inspect Cargo workspace: {}",
         String::from_utf8_lossy(&data.stderr).trim()
     );
-    let metadata: serde_json::Value = serde_json::from_slice(&data.stdout)?;
+    Ok(serde_json::from_slice(&data.stdout)?)
+}
+
+pub fn workspace_inputs(paths: &mut Vec<PathBuf>) -> Result<()> {
+    let metadata = metadata()?;
     let root = std::env::current_dir()?;
     let local = |field: &serde_json::Value| -> Result<PathBuf> {
         let path = Path::new(field.as_str().context("missing Cargo target path")?);
@@ -52,6 +55,9 @@ pub fn workspace_inputs(paths: &mut Vec<PathBuf>) -> Result<()> {
 pub struct Products {
     pub bins: BTreeMap<String, PathBuf>,
     pub library: Option<PathBuf>,
+    // Keep the last raw fingerprints separate from the signed images in the app.
+    #[cfg(target_os = "macos")]
+    pub inherited: Hashes,
 }
 
 impl Products {
@@ -228,6 +234,46 @@ fn dependency_hash(
     ))
 }
 
+// Check that the receipt's consumer map still covers every retained Cargo fingerprint.
+#[cfg(target_os = "macos")]
+pub fn confirm_installed<'a>(
+    old: &Receipt,
+    paths: impl Iterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    let known: BTreeMap<PathBuf, Evidence> = serde_json::from_slice(
+        &fs::read(Path::new(STATE).join("cargo.json")).context("missing Cargo fingerprints")?,
+    )?;
+    for path in paths {
+        let name = path
+            .file_name()
+            .context("missing binary name")?
+            .to_string_lossy();
+        let Some(Evidence::Product {
+            hash,
+            dependencies: Some(digest),
+        }) = known.get(path)
+        else {
+            anyhow::bail!("missing Cargo fingerprint for {name}");
+        };
+        let deps: BTreeMap<_, _> = old
+            .inputs
+            .iter()
+            .filter(|(p, _)| {
+                old.consumers
+                    .get(*p)
+                    .is_some_and(|list| list.iter().any(|n| n == &name))
+            })
+            .collect();
+        ensure!(
+            !deps.is_empty()
+                && old.outputs.get(path) == Some(hash)
+                && blake3::hash(&serde_json::to_vec(&deps)?).to_hex().as_str() == digest,
+            "inconsistent dependency evidence for {name}"
+        );
+    }
+    Ok(())
+}
+
 fn check_reuse(
     cache: &Path,
     old: Option<&Receipt>,
@@ -290,6 +336,10 @@ pub fn build(
     consumers: &mut Consumers,
     attempt: &mut Attempt,
 ) -> Result<Products> {
+    #[cfg(target_os = "macos")]
+    let installed = app::reuse::select(cfg, opts, old, inputs, consumers, attempt)?;
+    #[cfg(not(target_os = "macos"))]
+    let installed = Products::default();
     let mut products = Products::default();
     let mut cached = Vec::new();
     // Commit each verified Cargo step independently. A later cdylib failure
@@ -322,7 +372,13 @@ pub fn build(
             outputs.extend(files);
             Ok(())
         };
-    if cfg.cargo_bins() {
+    let needed: Vec<_> = cfg
+        .bins
+        .iter()
+        .filter(|name| !installed.bins.contains_key(*name))
+        .collect();
+    if cfg.cargo_bins() && (cfg.bins.is_empty() || !needed.is_empty()) {
+        attempt.phase("cargo");
         let mut cmd = Command::new("cargo");
         cmd.arg("build");
         if !opts.debug {
@@ -337,7 +393,7 @@ pub fn build(
         if cfg.bins.is_empty() {
             cmd.arg("--bins");
         }
-        for bin in &cfg.bins {
+        for bin in &needed {
             cmd.arg("--bin").arg(bin);
         }
         collect(
@@ -349,7 +405,12 @@ pub fn build(
             &attempt.events,
         )?;
         ensure!(
-            !products.bins.is_empty() && cfg.bins.iter().all(|b| products.bins.contains_key(b)),
+            !products.bins.is_empty()
+                && needed.iter().all(|b| products.bins.contains_key(*b))
+                && products
+                    .bins
+                    .keys()
+                    .all(|name| !installed.bins.contains_key(name)),
             "missing binary targets"
         );
         record(
@@ -359,7 +420,9 @@ pub fn build(
             attempt,
         )?;
     }
-    if let Some(package) = &cfg.cdylib {
+    if let Some(package) = &cfg.cdylib
+        && installed.library.is_none()
+    {
         cached.clear();
         attempt.phase("cargo_library");
         collect(
@@ -384,6 +447,12 @@ pub fn build(
             .with_context(|| format!("Cargo produced no cdylib for {package}"))?;
         record(snapshot([lib.clone()])?, true, &cached, attempt)?;
         compare_files(&*outputs)?;
+    }
+    products.bins.extend(installed.bins);
+    products.library = products.library.or(installed.library);
+    #[cfg(target_os = "macos")]
+    {
+        products.inherited = installed.inherited;
     }
     Ok(products)
 }

@@ -28,6 +28,7 @@ mod publish;
 mod swiftpm;
 #[cfg(target_os = "macos")]
 mod uuid;
+mod versions;
 
 #[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
 enum Installed {
@@ -36,9 +37,12 @@ enum Installed {
 }
 
 #[derive(Parser)]
-#[command(version=concat!(env!("CARGO_PKG_VERSION"), " (", env!("SMART_BUILD_REVISION"), ")"),about, group=clap::ArgGroup::new("mode").args(["plan","check","status","verify","verify_binary","force","adopt","stage","cache","prune_staged"]), group=clap::ArgGroup::new("inspection").args(["plan","check","status"]),
+#[command(version=concat!(env!("CARGO_PKG_VERSION"), " (", env!("SMART_BUILD_REVISION"), ")"),about, group=clap::ArgGroup::new("mode").args(["plan","check","status","verify","verify_binary","force","adopt","stage","cache","prune_staged","versions"]), group=clap::ArgGroup::new("inspection").args(["plan","check","status"]),
 group=clap::ArgGroup::new("destination_check").args(["status","check","verify"]))]
 struct Options {
+    /// Identify this CLI and other installations without executing them
+    #[arg(long, exclusive = true)]
+    versions: bool,
     /// Project root (defaults to the current directory)
     #[arg(default_value = ".")]
     project: PathBuf,
@@ -84,7 +88,7 @@ struct Options {
     /// Build a verified candidate in private staging without publishing it
     #[arg(long)]
     stage: bool,
-    /// Repackage verified components without compiling, or use =rust to allow Swift rebuilds
+    /// Repackage without compiling, or use =rust to rebuild Swift and isolated Rust binaries
     #[arg(long, requires = "stage", num_args=0..=1, require_equals=true, default_missing_value="all")]
     from_installed: Option<Installed>,
     /// Report project state bytes and retained macOS candidates without removing files
@@ -476,6 +480,10 @@ fn project_lock(state: &Path, read_only: bool) -> Result<Option<fs::File>> {
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
     let mut opts = Options::parse();
+    if opts.versions {
+        versions::show();
+        return ExitCode::SUCCESS;
+    }
     let run = (|| -> Result<bool> {
         for path in opts.installed.iter_mut().chain(opts.events.iter_mut()) {
             *path = std::path::absolute(&*path)?;
@@ -498,6 +506,14 @@ fn main() -> std::process::ExitCode {
                 );
             }
             eprintln!("Error: {err:#}");
+            if !opts.json
+                && matches!(
+                    err.downcast_ref::<Blocked>().map(|b| b.0),
+                    Some("builder_version" | "builder_pin")
+                )
+            {
+                versions::show();
+            }
             ExitCode::FAILURE
         }
     }
@@ -642,8 +658,14 @@ fn execute(opts: &Options) -> Result<bool> {
     }
     let origin = provenance::Origin::capture(&cfg, &before, &config)?;
     let changes = report::changes(previous.as_ref(), &before, true);
-    progress::monitor(opts.events.as_deref(), |events| {
-        Attempt::run(&receipt, changes, events, |attempt| {
+    let samples = report::samples(&receipt);
+    let estimate = if opts.force || opts.stage || opts.adopt {
+        None
+    } else {
+        report::estimate(&samples, &changes)
+    };
+    progress::monitor(opts.events.as_deref(), estimate, |events| {
+        Attempt::run(&receipt, changes, events, samples, |attempt| {
             let mut outputs = Hashes::new();
             let mut consumers = Consumers::new();
             #[cfg(target_os = "macos")]
@@ -680,25 +702,15 @@ fn execute(opts: &Options) -> Result<bool> {
                     outputs.extend(snapshot([e.bundle.clone()])?);
                 }
             } else {
-                let artifacts = if let Some(_mode) = opts.from_installed {
-                    #[cfg(not(target_os = "macos"))]
-                    anyhow::bail!("installed components require macOS");
-                    #[cfg(target_os = "macos")]
-                    app::installed_products(&cfg, previous.as_ref(), &before, _mode, attempt)?
-                } else {
-                    if cfg.cargo_bins() || cfg.cdylib.is_some() {
-                        attempt.phase("cargo");
-                    }
-                    cargo::build(
-                        &cfg,
-                        opts,
-                        previous.as_ref(),
-                        &before,
-                        &mut outputs,
-                        &mut consumers,
-                        attempt,
-                    )?
-                };
+                let artifacts = cargo::build(
+                    &cfg,
+                    opts,
+                    previous.as_ref(),
+                    &before,
+                    &mut outputs,
+                    &mut consumers,
+                    attempt,
+                )?;
                 attempt.phase("verification");
                 if opts.from_installed.is_none() && !artifacts.bins.is_empty() {
                     println!("Cargo executables: {}", artifacts.bins.len());
@@ -738,7 +750,14 @@ fn execute(opts: &Options) -> Result<bool> {
                             |bundle_files| {
                                 let mut all = outputs.clone();
                                 all.extend(bundle_files);
-                                save(&receipt, &before, &all, &origin, &consumers)
+                                save(
+                                    &receipt,
+                                    &before,
+                                    &all,
+                                    &origin,
+                                    &consumers,
+                                    previous.as_ref().map(|old| (old, &artifacts.inherited)),
+                                )
                             },
                         );
                     }
@@ -748,7 +767,7 @@ fn execute(opts: &Options) -> Result<bool> {
                 inputs(&cfg, &config)? == before,
                 "inputs changed during build; receipt not updated"
             );
-            save(&receipt, &before, &outputs, &origin, &consumers)
+            save(&receipt, &before, &outputs, &origin, &consumers, None)
         })
     })?;
     Ok(true)
@@ -881,6 +900,7 @@ fn save(
     outputs: &Hashes,
     origin: &provenance::Origin,
     consumers: &Consumers,
+    inherited: Option<(&Receipt, &Hashes)>,
 ) -> Result<()> {
     ensure!(!outputs.is_empty(), "no build outputs");
     #[cfg(unix)]
@@ -893,7 +913,24 @@ fn save(
         }
     }
     #[cfg(not(unix))]
-    let executables: Vec<&Path> = Vec::new();
+    let mut executables: Vec<&Path> = Vec::new();
+    let mut merged;
+    let outputs = if let Some((old, kept)) = inherited.filter(|(_, k)| !k.is_empty()) {
+        // These hashes describe evicted raw outputs. Never substitute signed bundle hashes.
+        merged = outputs.clone();
+        for (path, hash) in kept {
+            ensure!(
+                merged.insert(path.clone(), hash.clone()).is_none(),
+                "duplicate raw output"
+            );
+            if old.executables.contains(path) {
+                executables.push(path);
+            }
+        }
+        &merged
+    } else {
+        outputs
+    };
     persist(
         receipt,
         &serde_json::json!({"inputs":inputs,"outputs":outputs,"executables":executables,"origin":origin,"consumers":consumers}),

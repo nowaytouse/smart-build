@@ -30,7 +30,7 @@ pub struct Summary {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Sample {
+pub struct Sample {
     elapsed_ms: u64,
     cargo_ms: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -83,6 +83,60 @@ impl Sample {
             (false, _) => "rust_incremental",
         }
     }
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct Estimate {
+    pub kind: &'static str,
+    pub sample_count: usize,
+    pub median_ms: u64,
+    #[serde(skip)]
+    pub built: usize,
+}
+
+impl std::fmt::Display for Estimate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Estimated {:.1}s from {} comparable {} builds (median)",
+            self.median_ms as f64 / 1000.,
+            self.sample_count,
+            self.kind
+        )
+    }
+}
+
+pub fn samples(receipt: &Path) -> Vec<Sample> {
+    Summary::load(&receipt.with_extension("last.json"))
+        .map(|s| s.samples)
+        .unwrap_or_default()
+}
+
+pub fn estimate(samples: &[Sample], changes: &BTreeMap<String, usize>) -> Option<Estimate> {
+    if changes.is_empty() {
+        return None;
+    }
+    let mut comparable = samples
+        .iter()
+        .filter(|s| !s.publication_resumed && s.elapsed_ms > 0 && s.input_changes == *changes);
+    let first = comparable.next()?;
+    let kind = first.kind();
+    let mut times = vec![first.elapsed_ms];
+    for s in comparable {
+        if kind == "unclassified"
+            || s.kind() != kind
+            || (s.built, s.reused) != (first.built, first.reused)
+        {
+            return None;
+        }
+        times.push(s.elapsed_ms);
+    }
+    (times.len() >= 2).then(|| Estimate {
+        kind,
+        sample_count: times.len(),
+        median_ms: median(times),
+        built: first.built,
+    })
 }
 
 #[derive(Serialize)]
@@ -167,6 +221,7 @@ fn history(samples: &[Sample]) -> Option<History> {
 fn history_combines_cargo_steps_without_inventing_missing_timings() {
     let mut summary = Summary {
         outcome: "deployed".into(),
+        reused: 2,
         input_changes: [("revision".into(), 1)].into(),
         phase_ms: [
             ("cargo".into(), 3),
@@ -182,6 +237,15 @@ fn history_combines_cargo_steps_without_inventing_missing_timings() {
     };
     summary.record();
     let stats = history(&summary.samples).unwrap();
+    let changes = &summary.input_changes;
+    assert!(estimate(&summary.samples[..1], changes).is_none());
+    assert!(estimate(&summary.samples, changes).is_none());
+    assert!(estimate(&summary.samples, &BTreeMap::new()).is_none());
+    let expected = estimate(&summary.samples[..2], changes).unwrap();
+    assert_eq!(
+        (expected.kind, expected.sample_count, expected.median_ms),
+        ("revision_only", 2, 15)
+    );
     assert_eq!(stats.median_phase_ms["cargo"], 12);
     assert_eq!(stats.median_phase_ms["signing"], 2);
     assert_eq!(stats.latest_delta_ms, Some(-10));
@@ -260,6 +324,7 @@ impl Attempt {
         receipt: &Path,
         input_changes: BTreeMap<String, usize>,
         events: progress::Events,
+        samples: Vec<Sample>,
         build: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let file = receipt.with_extension("last.json");
@@ -268,7 +333,7 @@ impl Attempt {
             file: file.clone(),
             events,
             data: Summary {
-                samples: Summary::load(&file).map(|s| s.samples).unwrap_or_default(),
+                samples,
                 input_changes,
                 outcome: "unfinished".into(),
                 phase: "build".into(),
@@ -472,6 +537,7 @@ pub fn inspect(
         .as_mut()
         .map(|s| std::mem::take(&mut s.samples))
         .unwrap_or_default();
+    let estimate = estimate(&samples, &changes);
     let installed = bundle
         .as_ref()
         .and_then(|r| r.as_ref().ok())
@@ -492,7 +558,7 @@ pub fn inspect(
                     "changed_rust_tools":tools, "sdk_build":sdk_build, "sdk_changed":sdk_changed,
                     "swift_host":cfg.app.as_ref().is_some_and(|a| !a.swift.is_empty()),
                     "self_test_configured":cfg.app.as_ref().is_some_and(|a| !a.self_test.is_empty()),
-                    "jobs": cfg.jobs
+                    "estimate": estimate, "jobs": cfg.jobs
                 })),
                 "inputs_match": old.map(|_| changes.is_empty()), "worktree":worktree, "built_from":origin,
                 "profile": if opts.debug {"dev"} else {"release"},
@@ -522,8 +588,16 @@ pub fn inspect(
         {
             built.describe("Built from Git");
         }
+        if (opts.status || opts.plan) && versions::path_differs() {
+            println!(
+                "PATH selects another smart-build. Run this CLI with --versions to compare installations."
+            );
+        }
         if opts.plan {
             describe(cfg, opts, old)?;
+            if let Some(estimate) = estimate {
+                println!("{estimate}");
+            }
             if sdk_changed == Some(true) {
                 println!("SDK build changed since the last successful build.");
             }

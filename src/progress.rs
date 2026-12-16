@@ -7,7 +7,11 @@ use std::{
 
 pub type Events = Sender<(&'static str, String)>;
 
-pub fn monitor(path: Option<&Path>, build: impl FnOnce(Events) -> Result<()>) -> Result<()> {
+pub fn monitor(
+    path: Option<&Path>,
+    mut estimate: Option<report::Estimate>,
+    build: impl FnOnce(Events) -> Result<()>,
+) -> Result<()> {
     let mut file = if let Some(path) = path {
         let mut create = fs::OpenOptions::new();
         #[cfg(unix)]
@@ -29,6 +33,9 @@ pub fn monitor(path: Option<&Path>, build: impl FnOnce(Events) -> Result<()>) ->
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let start = Instant::now();
+            if let Some(expected) = estimate {
+                eprintln!("[smart-build] {expected}");
+            }
             let mut last = start;
             let mut phase = "build".to_owned();
             loop {
@@ -42,14 +49,31 @@ pub fn monitor(path: Option<&Path>, build: impl FnOnce(Events) -> Result<()>) ->
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
-                        eprintln!("[smart-build] {phase}, {}s elapsed, {}s since last event. Still waiting.",
+                        let eta = estimate.map_or_else(String::new, |expected| {
+                            match expected.median_ms.checked_sub(start.elapsed().as_millis() as u64) {
+                                Some(ms) if ms > 0 => format!(" About {}s remaining.", ms.div_ceil(1000)),
+                                _ => " Past the historical median.".into(),
+                            }
+                        });
+                        eprintln!("[smart-build] {phase}, {}s elapsed, {}s since last event. Still waiting.{eta}",
                             start.elapsed().as_secs(), last.elapsed().as_secs());
                         ("heartbeat", None)
                     }
                 };
+                if let Some(expected) = estimate
+                    && (phase == "publication_retry"
+                        || (expected.built == 0 && (event == "cargo_built" || phase == "swift")))
+                {
+                    estimate = None;
+                    eprintln!("[smart-build] Build path changed, withdrawing time estimate.");
+                }
                 if let Some(out) = &mut file {
+                    let elapsed = start.elapsed().as_millis() as u64;
+                    let remaining = estimate.and_then(|e| e.median_ms.checked_sub(elapsed))
+                        .filter(|ms| *ms > 0 && event != "finish");
                     let row = serde_json::json!({"schema":1,"event":event,"phase":phase,
-                        "detail":detail,"elapsed_ms":start.elapsed().as_millis(),"quiet_ms":last.elapsed().as_millis()});
+                        "detail":detail,"elapsed_ms":elapsed,"quiet_ms":last.elapsed().as_millis(),
+                        "remaining_ms":remaining});
                     if let Err(error) = writeln!(out, "{row}") {
                         eprintln!("Warning: event log stopped: {error}");
                         file = None;

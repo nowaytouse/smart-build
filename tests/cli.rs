@@ -37,6 +37,40 @@ fn report(root: &Path, args: &[&str], success: bool) -> serde_json::Value {
 }
 
 #[test]
+fn versions_identifies_the_first_cli_without_executing_it_or_loading_a_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let exe = format!("smart-build{}", std::env::consts::EXE_SUFFIX);
+    let other = bin.join(&exe);
+    fs::write(&other, "#!/bin/sh\nprintf executed > ran\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(tmp.path().join("SmartBuild.lock"), "broken").unwrap();
+    fs::write(
+        tmp.path().join(".crates.toml"),
+        format!("[v1]\n'smart-build 0.2.1 (registry)' = ['{exe}']"),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_smart-build"))
+        .current_dir(tmp.path())
+        .arg("--versions")
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("First absolute PATH match") && text.contains("Cargo record: 0.2.1"),
+        "{text}"
+    );
+    assert!(!tmp.path().join("ran").exists());
+}
+
+#[test]
 fn automatic_inputs_follow_the_cargo_workspace_layout() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -492,6 +526,30 @@ fn build_events_are_jsonl_and_cannot_overwrite_a_prior_log() {
     assert_eq!(fs::read_to_string(log).unwrap(), text);
     cli(root, &["--events", "other.jsonl", "--status"], false);
     assert!(!root.join("other.jsonl").exists());
+    assert!(rows.iter().all(|r| r["remaining_ms"].is_null()));
+
+    let last = root.join(".smart-build/receipt.last.json");
+    let mut history: serde_json::Value = serde_json::from_slice(&fs::read(&last).unwrap()).unwrap();
+    let sample = serde_json::json!({"elapsed_ms":12000,"cargo_ms":100,"input_changes":{"rust":1},"built":0,"reused":1});
+    history["samples"] = serde_json::json!([sample, sample]);
+    fs::write(last, history.to_string()).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        "fn main(){println!(\"changed\");}",
+    )
+    .unwrap();
+    assert_eq!(
+        report(root, &["--plan"], true)["plan"]["estimate"]["median_ms"],
+        12000
+    );
+    cli(root, &["--events", "eta.jsonl"], true);
+    let events = fs::read_to_string(root.join("eta.jsonl")).unwrap();
+    let mut rows = events
+        .lines()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap());
+    assert!(rows.next().unwrap()["remaining_ms"].as_u64().is_some());
+    assert!(rows.find(|r| r["event"] == "cargo_built").unwrap()["remaining_ms"].is_null());
+    assert!(rows.all(|r| r["remaining_ms"].is_null()));
 }
 
 #[test]
@@ -652,6 +710,121 @@ self_test=['--self-test']"#,
     assert!(cli(root, &args, false).contains("cannot be isolated from Rust"));
     assert_eq!(fs::read(&receipt).unwrap(), before);
     assert!(!root.join("target").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn evicted_workers_are_selected_by_cargo_evidence_and_revision_policy() {
+    let tmp = project();
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q"]);
+    fs::create_dir(root.join("src/bin")).unwrap();
+    fs::write(
+        root.join("src/bin/aux.rs"),
+        "#[path=\"../private.rs\"] mod private; fn main(){ private::run(); }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/private.rs"),
+        "pub fn run(){println!(\"first\");}",
+    )
+    .unwrap();
+    let manifest = root.join("Cargo.toml");
+    fs::write(
+        root.join("Info.plist"),
+        r#"<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>worker</string>
+<key>CFBundleIdentifier</key><string>org.example.selective</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>SyntheticRevision</key><string>dev</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+    let original = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, format!("{original}\n[workspace.metadata.smart-build]\nreuse-after-clean=true\nbundle-only-revision=true\n")).unwrap();
+    fs::write(root.join("SmartBuild.toml"),
+        "inputs=['Cargo.toml','Cargo.lock','src']\nbins=['worker','aux']\n[app]\nname='Demo'\nexecutable='worker'\nidentifier='org.example.selective'\nself_test=['check']\n[app.macos]\nplist='Info.plist'\nrevision_key='SyntheticRevision'\n[app.macos.worker_names]\naux='other'").unwrap();
+    git(&["add", "src", "SmartBuild.toml", "Cargo.toml", "Cargo.lock"]);
+    git(&["commit", "-qm", "first"]);
+    cli(root, &[], true);
+    let target = root.join("target");
+    fs::remove_dir_all(&target).unwrap();
+    let app = root.join("Demo.app/Contents/MacOS");
+    let aux = app.join("other");
+    let installed = fs::read(&aux).unwrap();
+    git(&["commit", "-qm", "notes", "--allow-empty"]);
+    let args = ["--stage", "--from-installed=rust"];
+    cli(root, &["--stage", "--from-installed"], false);
+    cli(root, &args, true);
+    cli(root, &[], true);
+    let r = report(root, &["--check"], true);
+    assert_eq!(r["source_revision"], r["installed_revision"]);
+    assert_eq!(r["last_attempt"]["self_test_passed"], true);
+    assert_eq!(r["artifacts"]["missing"], 2);
+    assert!(!target.exists());
+    let path = root.join(".smart-build/app-Demo.json");
+    let receipt = fs::read(&path).unwrap();
+    let mut damaged: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+    damaged["consumers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("src/private.rs")
+        .unwrap();
+    fs::write(&path, damaged.to_string()).unwrap();
+    assert!(cli(root, &args, false).contains("inconsistent dependency evidence"));
+    fs::write(&path, receipt).unwrap();
+    fs::write(
+        root.join("src/private.rs"),
+        "pub fn run(){println!(\"updated\");}",
+    )
+    .unwrap();
+    cli(root, &args, true);
+    assert_eq!(fs::read(&aux).unwrap(), installed);
+    assert!(target.join("release/aux").exists());
+    assert!(!target.join("release/worker").exists());
+    let staged = report(root, &["--status"], true);
+    assert_eq!(staged["last_attempt"]["cargo_products"]["aux"], "built");
+    assert_eq!(
+        staged["last_attempt"]["cargo_products"]["worker"],
+        "installed"
+    );
+    cli(root, &[], true);
+    let status = report(root, &["--check"], true);
+    assert_eq!(
+        status["last_attempt"]["cargo_products"]["worker"],
+        "installed"
+    );
+    assert_eq!(status["artifacts"]["missing"], 1);
+    assert_eq!(status["artifacts"]["verified"], 1);
+    assert_eq!(Command::new(&aux).output().unwrap().stdout, b"updated\n");
+    assert!(Command::new(app.join("worker")).status().unwrap().success());
+    fs::write(root.join("src/new.rs"), "pub fn f(){}").unwrap();
+    cli(root, &args, false);
+    cli(root, &[], true);
+    assert_eq!(report(root, &["--check"], true)["artifacts"]["verified"], 2);
+    fs::write(&manifest, &original).unwrap();
+    cli(root, &[], true);
+    fs::remove_dir_all(&target).unwrap();
+    git(&["commit", "-qm", "unscoped", "--allow-empty"]);
+    cli(root, &args, false);
+    cli(root, &[], true);
+    assert!(target.join("release/worker").exists());
 }
 
 #[cfg(target_os = "macos")]

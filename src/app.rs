@@ -2,6 +2,7 @@ use super::*;
 mod checkpoint;
 pub(crate) mod recovery;
 mod retry;
+pub(crate) mod reuse;
 pub(crate) mod staged;
 use crate::{publish::publish_app_bundle, uuid::macho_image_ids};
 use std::os::unix::fs::PermissionsExt;
@@ -165,143 +166,28 @@ fn worker_path(a: &Bundle, contents: &Path, name: &str) -> PathBuf {
     contents.join(dir).join(filename)
 }
 
-// An explicit Rust input list keeps native sources separate. A Cargo .d
-// reference takes precedence even when a file is also a native resource.
-fn verify_rust_scope(cfg: &Recipe, a: &Bundle, old: &Receipt, inputs: &Hashes) -> Result<()> {
-    ensure!(
-        !cfg.inputs.is_empty()
-            && (cfg.cargo_bins() || cfg.cdylib.is_some())
-            && inputs.contains_key(Path::new("Cargo.toml"))
-            && inputs.contains_key(Path::new("Cargo.lock")),
-        "installed Rust reuse requires explicit Cargo inputs and products"
-    );
-    let origin = old.origin.as_ref().context("no recorded toolchain")?;
-    ensure!(
-        origin.toolchain_changes().is_some_and(|t| t.is_empty())
-            && origin.architecture.as_deref() == Some(std::env::consts::ARCH)
-            && origin.sdk_build.is_some()
-            && origin.sdk_build == provenance::sdk_build(),
-        "Rust toolchain, architecture or SDK changed or unavailable"
-    );
-    let dest = a.destination();
-    let raw = old
-        .outputs
-        .keys()
-        .filter(|p| !p.starts_with(&dest))
-        .collect::<Vec<_>>();
-    ensure!(
-        raw.len() == cfg.bins.len() + usize::from(cfg.cdylib.is_some())
-            && raw.iter().all(|p| p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| old.consumers.values().flatten().any(|n| n == name))),
-        "incomplete Cargo dependency evidence"
-    );
-    let mac = &a.macos;
-    for p in inputs.keys().chain(old.inputs.keys()) {
-        if inputs.get(p) == old.inputs.get(p) {
-            continue;
-        }
-        let native = a.swift.contains(p)
-            || (p == Path::new("<swift-host>") && !a.swift.is_empty())
-            || mac
-                .helpers
-                .iter()
-                .any(|h| h.swift.contains(p) || p == Path::new(&h.key()))
-            || a.resources
-                .iter()
-                .chain(&mac.resource_dirs)
-                .any(|d| p.starts_with(d))
-            || mac
-                .catalogs
-                .values()
-                .chain(mac.resource_map.values())
-                .chain(&mac.icon_png)
-                .any(|f| f == p);
-        ensure!(
-            native
-                && !old.consumers.contains_key(p)
-                && !cfg.inputs.iter().any(|dir| p.starts_with(dir)),
-            "input cannot be isolated from Rust: {}",
-            p.display()
-        );
-    }
-    Ok(())
-}
-
-/// Staging only. Never put a signed executable into Cargo's target directory.
-pub fn installed_products(
-    cfg: &Recipe,
-    old: Option<&Receipt>,
-    inputs: &Hashes,
-    mode: Installed,
-    attempt: &mut Attempt,
-) -> Result<cargo::Products> {
-    let a = cfg.app.as_ref().context("expected a managed app")?;
-    let old = old.context("no installed build receipt")?;
-    match mode {
-        Installed::All => ensure!(
-            old.inputs == *inputs,
-            "inputs changed since installation. Run a normal build first"
-        ),
-        Installed::Rust => verify_rust_scope(cfg, a, old, inputs)?,
-    }
-    attempt.phase("installed_verification");
-    let dest = a.destination();
-    verify_at(a, old, &dest)?;
-    let contents = dest.join("Contents");
-    let mut products = cargo::Products::default();
-    for name in &cfg.bins {
-        let path = if a.swift.is_empty() && (cfg.bins.len() == 1 || name == a.executable()) {
-            contents.join("MacOS").join(a.executable())
-        } else {
-            worker_path(a, &contents, name)
-        };
-        check_executable(&path)?;
-        image::verify(&path, image::HOST, false)?;
-        products.bins.insert(name.clone(), path);
-    }
-    if cfg.cdylib.is_some() {
-        let dir = contents.join("Frameworks");
-        let mut libs = old
-            .outputs
-            .keys()
-            .filter(|p| p.parent() == Some(&dir) && p.extension().is_some_and(|e| e == "dylib"));
-        let lib = libs.next().context("missing installed cdylib")?;
-        ensure!(libs.next().is_none(), "ambiguous installed cdylib");
-        image::verify(lib, image::HOST, true)?;
-        products.library = Some(lib.clone());
-    }
-    for path in products.paths() {
-        attempt.cargo_product(path, "installed");
-    }
-    println!("Reusing installed components from {}", dest.display());
-    Ok(products)
-}
-
 // Check the bytes actually copied before signing or running the private candidate.
-fn copy_binary(src: &Path, dest: &Path, installed: Option<&Receipt>) -> Result<()> {
+fn copy_binary(src: &Path, dest: &Path, expected: &Hashes) -> Result<()> {
     fs::copy(src, dest)?;
-    if let Some(old) = installed {
-        ensure!(
-            old.outputs.get(src) == Some(&hash_file(dest)?),
-            "installed component changed during reuse: {}",
-            src.display()
-        );
-    }
+
+    ensure!(
+        expected.get(src) == Some(&hash_file(dest)?),
+        "component changed during copy: {}",
+        src.display()
+    );
     Ok(())
 }
 
 fn install_binary(
     a: &Bundle,
-    installed: Option<&Receipt>,
+    expected: &Hashes,
     src: &Path,
     dest: &Path,
     entitled: bool,
     attempt: &mut Attempt,
 ) -> Result<()> {
     ensure!(!dest.try_exists()?, "duplicate binary: {}", dest.display());
-    copy_binary(src, dest, installed)?;
+    copy_binary(src, dest, expected)?;
     attempt.phase("signing");
     a.macos.sign(dest, entitled)?;
     attempt.phase("verification");
@@ -377,7 +263,7 @@ fn test(a: &Bundle, staged: &Path, host: &Path) -> Result<()> {
 fn assemble(
     a: &Bundle,
     products: &cargo::Products,
-    installed: Option<&Receipt>,
+    expected: &Hashes,
     staged: &Path,
     attempt: &mut Attempt,
     mut prepare: impl FnMut(Option<&native::Helper>, &Path, &mut Attempt) -> Result<()>,
@@ -401,7 +287,7 @@ fn assemble(
                 .get_key_value(a.executable())
                 .context("missing named Rust host")?
         };
-        copy_binary(source, &host, installed)?;
+        copy_binary(source, &host, expected)?;
         Some((name, source))
     } else {
         prepare(None, &host, attempt)?;
@@ -413,7 +299,7 @@ fn assemble(
         }
         install_binary(
             a,
-            installed,
+            expected,
             path,
             &worker_path(a, &contents, name),
             true,
@@ -424,9 +310,9 @@ fn assemble(
         let name = path.file_name().context("invalid cdylib name")?;
         let frameworks = contents.join("Frameworks");
         fs::create_dir(&frameworks)?;
-        install_binary(a, installed, path, &frameworks.join(name), false, attempt)?;
+        install_binary(a, expected, path, &frameworks.join(name), false, attempt)?;
         if mac.library_in_resources {
-            install_binary(a, installed, path, &resources.join(name), false, attempt)?;
+            install_binary(a, expected, path, &resources.join(name), false, attempt)?;
         }
     }
     for p in &a.resources {
@@ -582,7 +468,7 @@ pub fn deploy(
                 "installed Swift component is unproven: {name}"
             );
             if let Some(old) = prior {
-                copy_binary(&source, target, Some(old))?;
+                copy_binary(&source, target, &old.outputs)?;
                 let _ = attempt.events.send(("swift_reused", name.into()));
                 println!("cached: Swift {name}");
                 attempt.data.reused += 1;
@@ -615,14 +501,11 @@ pub fn deploy(
         verified
     } else {
         attempt.phase("packaging");
-        assemble(
-            a,
-            products,
-            old.filter(|_| opts.from_installed.is_some()),
-            &staged,
-            attempt,
-            prepare,
-        )?;
+        let mut sources = outputs.clone();
+        if let Some(receipt) = old {
+            sources.extend(recorded_files(&dest, receipt));
+        }
+        assemble(a, products, &sources, &staged, attempt, prepare)?;
         (std::time::SystemTime::now(), relocated(&staged, &dest)?)
     };
     attempt.phase("verification");
