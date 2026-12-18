@@ -68,6 +68,7 @@ Cargo.lock first. Cargo controls compilation and dependency freshness.
 | `smart-build --verify` | Check recorded binaries or the managed app on disk. No claim about source freshness or a running process. |
 | `smart-build --check` | Check declared inputs and delivery. Missing packaging products are reported separately for managed apps. |
 | `smart-build --events <new.jsonl>` | Write phase, component, heartbeat and completion events to a new file relative to the caller. |
+| `smart-build --feedback [PROJECT ...]` | Read local build history across targets and print a redacted JSON report. Defaults to the current project. |
 | `smart-build -j 3` | Limit Cargo, SwiftPM and swiftc workers for this build, overriding the recipe's job count. |
 | `smart-build --stage` | Build and test a private candidate. Keep it for inspection without updating the installed app or its receipt. |
 | `smart-build --stage --from-installed` | Repackage a verified managed macOS app without compiling, even after removing `target`. |
@@ -173,6 +174,52 @@ Phase timings measure elapsed milliseconds inside the build attempt.
 An interruption can leave `unfinished`. Only the successful receipt can
 establish the delivered version.
 
+## Diagnose a slow or interrupted build
+
+```sh
+smart-build --status
+smart-build --feedback . ../another-project
+smart-build --events next-run.jsonl
+```
+
+Each target's `.smart-build/*.last.json` keeps the current attempt and up to
+29 earlier attempts, including failures and unfinished work. The current entry
+updates at phase and worker-budget changes. The separate successful receipt
+remains the authority for verification. A missing finish after a process or
+machine stops leaves the last checkpoint, with no claim about who stopped it.
+If a command fails before an attempt starts, an explicit `--events` file
+records the preflight category when it can be created. Read-only inspections
+do not create history.
+
+`--feedback` reads all target histories directly, even when the usual build
+uses a different `--target` or profile. It numbers projects in argument order
+and reports recent attempts newest first, stage timings, failed and unfinished
+counts, worker limits, and successful timing groups. Older versions retained
+fewer details. `receipt_only` means receipt files exist without attempt logs.
+The reader counts those files without validating their contents. A missing
+history says nothing about builds elsewhere. Busy
+or unreadable projects produce a nonzero exit while other results remain
+available. No projects are discovered in the background, no recipes are
+executed and nothing is uploaded.
+
+The feedback view omits paths, target names, command lines, Git identifiers,
+timestamps, environment values and raw compiler messages. Review it before
+sharing. Local receipts, terminal diagnostics and explicit JSONL streams
+can identify components. Keep them private.
+
+For a failed run, compare the final phase with the recorded reason.
+
+| Reason | What to check |
+| --- | --- |
+| `cargo_build` | Cargo reported an unsuccessful build. Inspect the compiler diagnostic in the terminal. |
+| `child_signal`, `child_exit` | Inspect the signal or exit code. A signal alone cannot identify a user cancellation. |
+| `cargo_stream`, `cargo_incomplete` | Cargo's stream was malformed or ended without a completion record. Check wrappers and retry. |
+| `cargo_reuse` | Cache evidence conflicts. Rebuild the affected target in a fresh target directory. |
+
+For an app, compare the installed copy with `--check --installed ./Example.app`
+before retrying. A Cargo-only check covers its recorded outputs. An external
+packager can still have an older app installed.
+
 ## Understand a rebuild
 
 `--status` separates current Git changes from the saved build origin. The
@@ -190,7 +237,9 @@ Declare project-specific settings in `env_inputs`. A change in the reported
 Cargo or rustc version is advisory. It does not invalidate an installed app.
 
 A long build reports elapsed and quiet time every 15 seconds without a new
-event. It never stops a compiler purely for being quiet. For automation, use
+event. Heartbeats include the last observed Cargo artifact and available
+activity hints from Cargo, including explicit lock waits. Silence alone
+never implies a lock wait. For automation, use
 `--events build.jsonl` and follow the file as it grows. A Cargo freshness
 event precedes independent verification. Check the final event and exit code.
 The local attempt record also keeps the most recent 30 successful build
@@ -213,7 +262,13 @@ remaining range. Event records retain the median-based `remaining_ms`.
 how long rebuilding would have taken.
 A missing estimate, an overrun or a completed build has no countdown.
 Publication retries and unexpected compilation on a reuse-only estimate
-withdraw the prediction. Timings never authorize reuse or stop a build.
+withdraw the prediction. A changed worker budget also withdraws it and
+excludes that success from future full-budget estimates. Budget events
+give the requested and effective limits and the reason. A null limit leaves
+the choice to the compiler. `plan.estimate_unavailable` explains missing
+estimates. `plan.tracked_outside_snapshot` lists up to eight changed tracked
+paths to review for missing recipe inputs. Timings never authorize reuse or
+stop a build.
 
 A helper may set `self_test` inside `[[app.macos.helpers]]` when the host
 also declares a self-test. Both must pass before publishing a new candidate.

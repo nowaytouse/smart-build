@@ -13,6 +13,7 @@ use walkdir::WalkDir;
 #[cfg(target_os = "macos")]
 mod app;
 mod cargo;
+mod feedback;
 #[cfg(target_os = "macos")]
 mod guard;
 mod image;
@@ -40,6 +41,9 @@ enum Installed {
 #[command(version=concat!(env!("CARGO_PKG_VERSION"), " (", env!("SMART_BUILD_REVISION"), ")"),about, group=clap::ArgGroup::new("mode").args(["plan","check","status","verify","verify_binary","force","adopt","stage","cache","prune_staged","versions"]), group=clap::ArgGroup::new("inspection").args(["plan","check","status"]),
 group=clap::ArgGroup::new("destination_check").args(["status","check","verify"]))]
 struct Options {
+    /// Print local, anonymized build diagnostics as JSON for the selected projects
+    #[arg(long, exclusive = true, num_args = 0.., value_name = "PROJECT")]
+    feedback: Option<Vec<PathBuf>>,
     /// Identify this CLI and other installations without executing them
     #[arg(long, exclusive = true)]
     versions: bool,
@@ -485,10 +489,20 @@ fn main() -> std::process::ExitCode {
         return ExitCode::SUCCESS;
     }
     let run = (|| -> Result<bool> {
+        if let Some(projects) = &opts.feedback {
+            return feedback::show(projects);
+        }
         for path in opts.installed.iter_mut().chain(opts.events.iter_mut()) {
             *path = std::path::absolute(&*path)?;
         }
-        execute(&opts)
+        let mut pending = opts.events.take();
+        let result = execute(&opts, &mut pending);
+        if let (Err(error), Some(path)) = (&result, pending)
+            && let Err(e) = progress::preflight_error(&path, error)
+        {
+            eprintln!("Warning: could not record preflight error: {e:#}");
+        }
+        result
     })();
     match run {
         Ok(true) => ExitCode::SUCCESS,
@@ -499,13 +513,13 @@ fn main() -> std::process::ExitCode {
                     Some(fs::TryLockError::WouldBlock) => "build_active",
                     _ => "blocked",
                 };
-                let reason = err.downcast_ref::<Blocked>().map(|e| e.0);
+                let reason = feedback::reason(&err);
                 println!(
                     "{}",
                     serde_json::json!({"schema":1, "status":status, "reason":reason})
                 );
             }
-            eprintln!("Error: {err:#}");
+            eprintln!("Error: {err:#} [{}]", feedback::reason(&err));
             if !opts.json
                 && matches!(
                     err.downcast_ref::<Blocked>().map(|b| b.0),
@@ -519,7 +533,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn execute(opts: &Options) -> Result<bool> {
+fn execute(opts: &Options, pending: &mut Option<PathBuf>) -> Result<bool> {
     let config = match &opts.config {
         Some(p) => p
             .canonicalize()
@@ -614,7 +628,7 @@ fn execute(opts: &Options) -> Result<bool> {
     }
     if opts.verify {
         if cfg.external.is_none() {
-            let old = previous.as_ref().context("no build receipt")?;
+            let old = previous.as_ref().context("no build receipt for this configuration. Check --target and --debug or run a build first")?;
             ensure!(
                 old.inputs.get(Path::new("<recipe>")) == recipe_hash.as_ref(),
                 "recipe differs from build receipt"
@@ -658,15 +672,15 @@ fn execute(opts: &Options) -> Result<bool> {
     }
     let origin = provenance::Origin::capture(&cfg, &before, &config)?;
     let changes = report::changes(previous.as_ref(), &before, true);
-    let samples = report::samples(&receipt);
+    let prior = report::prior(&receipt);
     let profile = if opts.force || opts.stage || opts.adopt {
         String::new()
     } else {
         report::profile(&cfg, previous.as_ref(), &before)
     };
-    let estimate = report::estimate(&samples, &changes, &profile);
-    progress::monitor(opts.events.as_deref(), estimate, |events| {
-        Attempt::run(&receipt, changes, events, samples, profile, |attempt| {
+    let estimate = report::estimate(&prior.samples, &changes, &profile).ok();
+    progress::monitor(pending.take().as_deref(), estimate, |events| {
+        Attempt::run(&receipt, changes, events, prior, profile, |attempt| {
             let mut outputs = Hashes::new();
             let mut consumers = Consumers::new();
             #[cfg(target_os = "macos")]
@@ -684,7 +698,7 @@ fn execute(opts: &Options) -> Result<bool> {
             }
             if let Some(package) = &cfg.swift_package {
                 attempt.phase("swiftpm");
-                outputs = package.build(cfg.jobs)?;
+                outputs = package.build(cfg.jobs, attempt)?;
             } else if let Some(e) = &cfg.external {
                 ensure!(
                     opts.config.is_some(),
@@ -698,7 +712,7 @@ fn execute(opts: &Options) -> Result<bool> {
                     let mut cmd = Command::new(&e.command[0]);
                     cmd.args(&e.command[1..]);
 
-                    ensure!(cmd.status()?.success(), "project builder failed");
+                    attempt.child_status(cmd.status()?, "project builder")?;
                     app::audit(e)?;
                     outputs.extend(snapshot([e.bundle.clone()])?);
                 }

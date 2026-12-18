@@ -72,16 +72,13 @@ fn collect(
     library: bool,
     products: &mut Products,
     cached: &mut Vec<PathBuf>,
-    events: &progress::Events,
+    attempt: &mut Attempt,
 ) -> Result<()> {
     cmd.args(["--locked", "--message-format=json-render-diagnostics"]);
     if cfg.offline {
         cmd.arg("--offline");
     }
-    #[cfg(target_os = "macos")]
-    let (jobs, _slot) = guard::compiler_jobs(cfg.jobs);
-    #[cfg(not(target_os = "macos"))]
-    let jobs = cfg.jobs;
+    let (jobs, _slot) = attempt.compiler_jobs(cfg.jobs);
     if let Some(jobs) = jobs {
         cmd.arg("--jobs").arg(jobs.to_string());
     }
@@ -102,15 +99,29 @@ fn collect(
     {
         cmd.env("MACOSX_DEPLOYMENT_TARGET", minimum);
     }
-    let mut child = cmd.stdout(Stdio::piped()).spawn().context("start Cargo")?;
+    attempt.data.cargo_finished = None;
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start Cargo")
+        .context(Blocked("cargo_start"))?;
+    let stderr = child.stderr.take().context("missing Cargo diagnostics")?;
+    let events = attempt.events.clone();
+    let diagnostics = std::thread::spawn(move || progress::cargo_diagnostics(stderr, &events));
     let stdout = child.stdout.take().context("missing Cargo output")?;
+    let mut finished = None;
     let read = (|| -> Result<()> {
-        let mut finished = false;
         for line in BufReader::new(stdout).lines() {
             let msg: serde_json::Value =
                 serde_json::from_str(&line?).context("read Cargo artifact message")?;
             if msg["reason"] == "build-finished" {
-                finished = msg["success"] == true;
+                ensure!(finished.is_none(), "duplicate Cargo completion");
+                finished = Some(
+                    msg["success"]
+                        .as_bool()
+                        .context("invalid Cargo completion")?,
+                );
             }
             if msg["reason"] != "compiler-artifact" {
                 continue;
@@ -124,7 +135,9 @@ fn collect(
                 } else {
                     "cargo_built"
                 };
-                let _ = events.send((event, name.to_owned()));
+                let _ = attempt
+                    .events
+                    .send(progress::Event::Note(event, name.to_owned()));
             }
             let path = if library && kind == "cdylib" {
                 let files = msg["filenames"]
@@ -169,12 +182,30 @@ fn collect(
                 println!("built: {name}");
             }
         }
-        ensure!(finished, "Cargo did not finish successfully");
         Ok(())
     })();
     let status = child.wait()?;
-    read?;
-    ensure!(status.success(), "Cargo failed: {status}");
+    match diagnostics.join() {
+        Ok(Ok(blocked)) => attempt.data.cargo_lock_observed |= blocked,
+        _ => eprintln!("Warning: could not forward all Cargo diagnostics"),
+    }
+    attempt.data.cargo_finished = finished;
+    let exit = attempt.child_status(status, "Cargo");
+    if let Err(error) = read {
+        return Err(error
+            .context(format!("invalid Cargo stream ({status})"))
+            .context(Blocked("cargo_stream")));
+    }
+    if finished == Some(false) && status.code().is_some() {
+        return Err(
+            anyhow::anyhow!("Cargo reported an unsuccessful build ({status})")
+                .context(Blocked("cargo_build")),
+        );
+    }
+    exit?;
+    finished
+        .context("Cargo exited without build-finished")
+        .context(Blocked("cargo_incomplete"))?;
     Ok(())
 }
 
@@ -396,14 +427,7 @@ pub fn build(
         for bin in &needed {
             cmd.arg("--bin").arg(bin);
         }
-        collect(
-            &mut cmd,
-            cfg,
-            false,
-            &mut products,
-            &mut cached,
-            &attempt.events,
-        )?;
+        collect(&mut cmd, cfg, false, &mut products, &mut cached, attempt)?;
         ensure!(
             !products.bins.is_empty()
                 && needed.iter().all(|b| products.bins.contains_key(*b))
@@ -439,7 +463,7 @@ pub fn build(
             true,
             &mut products,
             &mut cached,
-            &attempt.events,
+            attempt,
         )?;
         let lib = products
             .library

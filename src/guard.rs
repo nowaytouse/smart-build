@@ -133,7 +133,7 @@ impl Coordination {
 
 // Only one compiler group per user takes the full budget. Other projects
 // keep making progress and reassess at the next compiler invocation.
-pub fn compiler_jobs(requested: Option<NonZeroUsize>) -> (Option<NonZeroUsize>, Vec<fs::File>) {
+pub fn compiler_jobs(requested: Option<NonZeroUsize>) -> (progress::Budget, Vec<fs::File>) {
     let slot = Coordination {
         lock_directory: "Library/Caches/nowaytouse.smart-build/parallelism".into(),
         flock: vec!["compiler.lock".into()],
@@ -157,46 +157,53 @@ pub fn compiler_jobs(requested: Option<NonZeroUsize>) -> (Option<NonZeroUsize>, 
         .ok()
         .filter(|out| out.status.success())
         .and_then(|out| String::from_utf8(out.stdout).ok()?.trim().parse().ok());
-    let jobs = budget(requested, !held.is_empty(), pressure);
-    if let Some(limit) = jobs
-        && jobs != requested
+    let decision = budget(requested, !held.is_empty(), pressure);
+    if let Some(limit) = decision.effective
+        && decision.effective != requested
     {
-        eprintln!(
-            "Compiler jobs limited to {} ({})",
-            limit,
-            if held.is_empty() {
-                "shared compiler slot unavailable"
-            } else {
-                "memory pressure"
-            }
-        );
+        eprintln!("Compiler jobs limited to {limit} ({})", decision.reason);
     }
-    (jobs, held)
+    (decision, held)
 }
 
 fn budget(
     requested: Option<NonZeroUsize>,
     exclusive: bool,
     pressure: Option<u8>,
-) -> Option<NonZeroUsize> {
-    match (exclusive, pressure) {
-        (false, _) | (_, Some(4)) => Some(NonZeroUsize::MIN),
-        (true, Some(2)) => {
-            NonZeroUsize::new(requested.unwrap_or(NonZeroUsize::MIN).get().div_ceil(2))
-        }
-        _ => requested,
+) -> progress::Budget {
+    use progress::Limit;
+    let (effective, reason) = match (exclusive, pressure) {
+        (false, _) => (Some(NonZeroUsize::MIN), Limit::SharedSlotUnavailable),
+        (_, Some(4)) => (Some(NonZeroUsize::MIN), Limit::MemoryPressure),
+        (_, Some(2)) => (
+            NonZeroUsize::new(requested.unwrap_or(NonZeroUsize::MIN).get().div_ceil(2)),
+            Limit::MemoryPressure,
+        ),
+        _ => (requested, Limit::None),
+    };
+    progress::Budget {
+        requested,
+        effective,
+        reason,
     }
 }
 
 #[test]
 fn compiler_pressure_only_reduces_parallelism() {
     let jobs = NonZeroUsize::new;
-    assert_eq!(budget(jobs(5), true, Some(1)), jobs(5));
-    assert_eq!(budget(jobs(5), true, Some(2)), jobs(3));
-    assert_eq!(budget(jobs(1), true, Some(2)), jobs(1));
-    assert_eq!(budget(jobs(5), true, Some(4)), jobs(1));
-    assert_eq!(budget(jobs(5), false, None), jobs(1));
-    assert_eq!(budget(None, true, None), None);
+    assert_eq!(budget(jobs(5), true, Some(1)).effective, jobs(5));
+    assert_eq!(budget(jobs(5), true, Some(2)).effective, jobs(3));
+    assert_eq!(budget(jobs(1), true, Some(2)).effective, jobs(1));
+    assert_eq!(budget(jobs(5), true, Some(4)).effective, jobs(1));
+    assert_eq!(budget(jobs(5), false, None).effective, jobs(1));
+    assert_eq!(budget(None, true, None).effective, None);
+    let half = budget(jobs(4), true, Some(2));
+    assert_eq!(half.effective, jobs(2));
+    assert_eq!(half.reason, progress::Limit::MemoryPressure);
+    assert_eq!(
+        budget(jobs(4), false, None).reason,
+        progress::Limit::SharedSlotUnavailable
+    );
 }
 
 fn active_processes(root: &Path) -> Result<Vec<(i32, PathBuf)>> {

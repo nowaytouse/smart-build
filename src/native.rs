@@ -328,14 +328,15 @@ impl Mac {
         sources: &[PathBuf],
         helper: Option<&Helper>,
         jobs: Option<std::num::NonZeroUsize>,
+        attempt: &mut Attempt,
     ) -> Result<()> {
         println!("Compiling Swift: {}", host.display());
         let mut command = self.swift_command(sources, helper)?;
-        let (jobs, _slot) = guard::compiler_jobs(jobs);
+        let (jobs, _slot) = attempt.compiler_jobs(jobs);
         if let Some(jobs) = jobs {
             command.arg("-j").arg(jobs.to_string());
         }
-        run(command.arg("-o").arg(host))
+        attempt.child_status(command.arg("-o").arg(host).status()?, "Swift compiler")
     }
 
     fn stamp(&self, path: &Path) -> Result<()> {

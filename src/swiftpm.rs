@@ -21,21 +21,24 @@ impl Package {
         Ok(())
     }
 
-    pub fn build(&self, jobs: Option<std::num::NonZeroUsize>) -> Result<Hashes> {
+    pub fn build(
+        &self,
+        jobs: Option<std::num::NonZeroUsize>,
+        attempt: &mut Attempt,
+    ) -> Result<Hashes> {
         if let Ok(meta) = Path::new(".build").symlink_metadata() {
             ensure!(meta.is_dir(), "invalid SwiftPM build directory");
         }
         let mut cmd = Command::new("swift");
         cmd.args(["build", "-c", "release", "--product", &self.product]);
-        #[cfg(target_os = "macos")]
-        let (jobs, _slot) = guard::compiler_jobs(jobs);
+        let (jobs, _slot) = attempt.compiler_jobs(jobs);
         if let Some(jobs) = jobs {
             cmd.arg("--jobs").arg(jobs.to_string());
         }
         if Path::new("Package.resolved").is_file() {
             cmd.arg("--disable-automatic-resolution");
         }
-        ensure!(cmd.status()?.success(), "Swift package build failed");
+        attempt.child_status(cmd.status()?, "Swift package build")?;
         let out = cmd.arg("--show-bin-path").output()?;
         ensure!(
             out.status.success(),

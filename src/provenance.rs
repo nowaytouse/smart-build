@@ -19,7 +19,9 @@ pub struct Origin {
 pub struct Worktree {
     head: String,
     changed_inputs: usize,
-    other_tracked_changes: usize,
+    pub other_tracked_changes: usize,
+    #[serde(skip)]
+    pub outside: Vec<PathBuf>,
     cargo_lock_modified: bool,
 }
 
@@ -49,6 +51,7 @@ impl Worktree {
             head: head.trim().into(),
             changed_inputs: 0,
             other_tracked_changes: 0,
+            outside: Vec::new(),
             cargo_lock_modified: false,
         };
         let root = std::env::current_dir().ok()?;
@@ -65,6 +68,9 @@ impl Worktree {
                 state.cargo_lock_modified |= path == Path::new("Cargo.lock");
             } else if !row.starts_with(b"?? ") {
                 state.other_tracked_changes += 1;
+                if state.outside.len() < 8 {
+                    state.outside.push(path.to_owned());
+                }
             }
         }
         Some(state)

@@ -529,7 +529,9 @@ pub fn deploy(
             );
             if let Some(old) = prior {
                 copy_binary(&source, target, &old.outputs)?;
-                let _ = attempt.events.send(("swift_reused", name.into()));
+                let _ = attempt
+                    .events
+                    .send(progress::Event::Note("swift_reused", name.into()));
                 attempt
                     .data
                     .swift_products
@@ -537,7 +539,9 @@ pub fn deploy(
                 println!("cached: Swift {name}");
                 attempt.data.reused += 1;
             } else if !opts.force && checkpoint.restore(&fingerprint, target)? {
-                let _ = attempt.events.send(("swift_resumed", name.into()));
+                let _ = attempt
+                    .events
+                    .send(progress::Event::Note("swift_resumed", name.into()));
                 attempt
                     .data
                     .swift_products
@@ -546,9 +550,16 @@ pub fn deploy(
                 attempt.data.reused += 1;
             } else {
                 attempt.phase("swift");
-                let _ = attempt.events.send(("swift_start", name.into()));
-                a.macos
-                    .compile(target, helper.map_or(&a.swift, |h| &h.swift), helper, jobs)?;
+                let _ = attempt
+                    .events
+                    .send(progress::Event::Note("swift_start", name.into()));
+                a.macos.compile(
+                    target,
+                    helper.map_or(&a.swift, |h| &h.swift),
+                    helper,
+                    jobs,
+                    attempt,
+                )?;
                 attempt.data.swift_products.insert(key, "built".into());
                 attempt.data.built += 1;
                 attempt.phase("verification");

@@ -8,12 +8,32 @@ pub struct Blocked(pub &'static str);
 
 impl std::fmt::Display for Blocked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "cannot validate {}", self.0)
+        match self.0 {
+            "child_signal" => f.write_str("child process interrupted"),
+            "child_exit" => f.write_str("child process exited unsuccessfully"),
+            "cargo_build" => f.write_str("build failed"),
+            "cargo_incomplete" | "cargo_stream" => f.write_str("incomplete Cargo evidence"),
+            _ => write!(f, "cannot validate {}", self.0),
+        }
     }
 }
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Summary {
+    #[serde(default)]
+    pub builder_version: Option<String>,
+    #[serde(default)]
+    pub started_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub budgets: Vec<(String, progress::Budget)>,
+    #[serde(default)]
+    pub child: Option<progress::Exit>,
+    #[serde(default)]
+    pub cargo_finished: Option<bool>,
+    #[serde(default)]
+    pub cargo_lock_observed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_attempts: Vec<feedback::Run>,
     pub outcome: String,
     pub reason: Option<String>,
     pub phase: String,
@@ -33,7 +53,7 @@ pub struct Summary {
     pub phase_ms: BTreeMap<String, u64>,
     pub input_changes: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    samples: Vec<Sample>,
+    pub samples: Vec<Sample>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -123,10 +143,15 @@ impl std::fmt::Display for Estimate {
     }
 }
 
-pub fn samples(receipt: &Path) -> Vec<Sample> {
-    Summary::load(&receipt.with_extension("last.json"))
-        .map(|s| s.samples)
-        .unwrap_or_default()
+pub fn prior(receipt: &Path) -> Summary {
+    let mut next = Summary::default();
+    if let Some(mut last) = Summary::load(&receipt.with_extension("last.json")) {
+        next.samples = std::mem::take(&mut last.samples);
+        next.prior_attempts = std::mem::take(&mut last.prior_attempts);
+        next.prior_attempts.truncate(28);
+        next.prior_attempts.insert(0, feedback::Run::from(&last));
+    }
+    next
 }
 
 // Group by the actual builder, test inputs, affected components and availability
@@ -169,9 +194,12 @@ pub fn estimate(
     samples: &[Sample],
     changes: &BTreeMap<String, usize>,
     profile: &str,
-) -> Option<Estimate> {
-    if changes.is_empty() || profile.is_empty() {
-        return None;
+) -> Result<Estimate, &'static str> {
+    if changes.is_empty() {
+        return Err("no recorded input changes");
+    }
+    if profile.is_empty() {
+        return Err("no comparable build profile");
     }
     let mut comparable = samples.iter().filter(|s| {
         !s.publication_resumed
@@ -179,7 +207,9 @@ pub fn estimate(
             && s.input_changes == *changes
             && s.profile == profile
     });
-    let first = comparable.next()?;
+    let first = comparable
+        .next()
+        .ok_or("no matching profile and input changes")?;
     let kind = first.kind();
     let mut times = vec![first.elapsed_ms];
     for s in comparable {
@@ -188,13 +218,16 @@ pub fn estimate(
             || s.components != first.components
             || (s.built, s.reused) != (first.built, first.reused)
         {
-            return None;
+            return Err("matching builds performed different work");
         }
         times.push(s.elapsed_ms);
     }
-    let min_ms = *times.iter().min()?;
-    let max_ms = *times.iter().max()?;
-    (times.len() >= 2).then(|| Estimate {
+    if times.len() < 2 {
+        return Err("only one comparable success, need two");
+    }
+    let min_ms = *times.iter().min().unwrap();
+    let max_ms = *times.iter().max().unwrap();
+    Ok(Estimate {
         kind,
         sample_count: times.len(),
         confidence: if times.len() < 5 || max_ms > min_ms.saturating_mul(2) {
@@ -231,6 +264,10 @@ fn median(mut times: Vec<u64>) -> u64 {
     times.sort_unstable();
     let n = times.len();
     times[n / 2].midpoint(times[(n - 1) / 2])
+}
+
+pub fn timing_groups(samples: &[Sample]) -> serde_json::Value {
+    serde_json::json!(history(samples).map(|h| h.groups))
 }
 
 fn history(samples: &[Sample]) -> Option<History> {
@@ -318,13 +355,13 @@ fn history_combines_cargo_steps_without_inventing_missing_timings() {
     summary.record();
     let stats = history(&summary.samples).unwrap();
     let changes = &summary.input_changes;
-    assert!(estimate(&summary.samples, changes, "new").is_none());
+    assert!(estimate(&summary.samples, changes, "new").is_err());
     for sample in &mut summary.samples {
         sample.profile = "new".into();
     }
-    assert!(estimate(&summary.samples[..1], changes, "new").is_none());
-    assert!(estimate(&summary.samples, changes, "new").is_none());
-    assert!(estimate(&summary.samples, &BTreeMap::new(), "new").is_none());
+    assert!(estimate(&summary.samples[..1], changes, "new").is_err());
+    assert!(estimate(&summary.samples, changes, "new").is_err());
+    assert!(estimate(&summary.samples, &BTreeMap::new(), "new").is_err());
     let expected = estimate(&summary.samples[..2], changes, "new").unwrap();
     assert_eq!(
         (expected.min_ms, expected.max_ms, expected.confidence),
@@ -333,7 +370,7 @@ fn history_combines_cargo_steps_without_inventing_missing_timings() {
     summary.samples[1]
         .components
         .insert("other".into(), "built".into());
-    assert!(estimate(&summary.samples[..2], changes, "new").is_none());
+    assert!(estimate(&summary.samples[..2], changes, "new").is_err());
     assert_eq!(
         (expected.kind, expected.sample_count, expected.median_ms),
         ("revision_only", 2, 15)
@@ -345,6 +382,17 @@ fn history_combines_cargo_steps_without_inventing_missing_timings() {
     assert_eq!(stats.groups["revision_rebuilt"].sample_count, 1);
     assert_eq!(stats.groups["unclassified"].sample_count, 1);
     assert_eq!(stats.latest_cargo_percent, Some(80.0));
+    summary.profile = "full_budget".into();
+    summary.budgets.push((
+        "cargo".into(),
+        progress::Budget {
+            requested: std::num::NonZeroUsize::new(4),
+            effective: std::num::NonZeroUsize::new(2),
+            reason: progress::Limit::MemoryPressure,
+        },
+    ));
+    summary.record();
+    assert!(summary.samples[0].profile.is_empty());
 }
 
 impl Summary {
@@ -360,7 +408,11 @@ impl Summary {
         self.samples.insert(
             0,
             Sample {
-                profile: self.profile.clone(),
+                profile: if self.budgets.iter().any(|(_, b)| b.requested != b.effective) {
+                    String::new()
+                } else {
+                    self.profile.clone()
+                },
                 components: self
                     .cargo_products
                     .iter()
@@ -391,6 +443,55 @@ pub struct Attempt {
 }
 
 impl Attempt {
+    pub fn compiler_jobs(
+        &mut self,
+        requested: Option<std::num::NonZeroUsize>,
+    ) -> (Option<std::num::NonZeroUsize>, Vec<fs::File>) {
+        #[cfg(target_os = "macos")]
+        let (budget, slot) = guard::compiler_jobs(requested);
+        #[cfg(not(target_os = "macos"))]
+        let (budget, slot) = (
+            progress::Budget {
+                requested,
+                effective: requested,
+                reason: progress::Limit::None,
+            },
+            Vec::new(),
+        );
+        let observed = (self.data.phase.clone(), budget);
+        if self.data.budgets.last() != Some(&observed) {
+            self.data.budgets.push(observed);
+            self.checkpoint();
+            let _ = self.events.send(progress::Event::Budget(budget));
+        }
+        (budget.effective, slot)
+    }
+
+    pub fn child_status(&mut self, status: std::process::ExitStatus, tool: &str) -> Result<()> {
+        if status.success() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+        #[cfg(not(unix))]
+        let signal = None;
+        self.data.child = Some(progress::Exit {
+            code: status.code(),
+            signal,
+        });
+        Err(anyhow::anyhow!("{tool} failed ({status})")).context(Blocked(if signal.is_some() {
+            "child_signal"
+        } else {
+            "child_exit"
+        }))
+    }
+
+    fn checkpoint(&self) {
+        if let Err(error) = persist(&self.file, &self.data) {
+            eprintln!("Warning: could not record current build phase: {error}");
+        }
+    }
+
     pub fn cargo_product(&mut self, path: &Path, source: &str) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         self.data
@@ -412,10 +513,10 @@ impl Attempt {
         self.since = now;
         if changed {
             // A crash must leave a useful phase, never a successful delivery claim.
-            if let Err(error) = persist(&self.file, &self.data) {
-                eprintln!("Warning: could not record current build phase: {error}");
-            }
-            let _ = self.events.send(("phase", next.to_owned()));
+            self.checkpoint();
+            let _ = self
+                .events
+                .send(progress::Event::Note("phase", next.to_owned()));
         }
     }
 
@@ -423,38 +524,46 @@ impl Attempt {
         receipt: &Path,
         input_changes: BTreeMap<String, usize>,
         events: progress::Events,
-        samples: Vec<Sample>,
+        prior: Summary,
         profile: String,
         build: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let file = receipt.with_extension("last.json");
-        let _ = events.send(("phase", "build".into()));
+        let _ = events.send(progress::Event::Note("phase", "build".into()));
         let mut attempt = Self {
             file: file.clone(),
             events,
             data: Summary {
-                samples,
+                builder_version: Some(env!("CARGO_PKG_VERSION").into()),
+                started_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_millis() as u64),
                 profile,
                 input_changes,
                 outcome: "unfinished".into(),
                 phase: "build".into(),
-                ..Summary::default()
+                ..prior
             },
             since: Instant::now(),
         };
-        persist(&file, &attempt.data)?;
-        let result = build(&mut attempt);
+        let result = persist(&file, &attempt.data).and_then(|_| build(&mut attempt));
         let phase = attempt.data.phase.clone();
         attempt.phase(&phase);
         let data = &mut attempt.data;
         if let Err(error) = &result {
             data.outcome = "failed".into();
-            data.reason = error.downcast_ref::<Blocked>().map(|b| b.0.to_owned());
+            data.reason = Some(feedback::reason(error).into());
         } else if data.outcome == "unfinished" {
             data.outcome = "verified".into();
         }
         data.record();
-        let _ = attempt.events.send(("finish", data.outcome.clone()));
+        let _ = attempt.events.send(progress::Event::Finish {
+            outcome: data.outcome.clone(),
+            reason: data.reason.clone(),
+            exit: data.child,
+            cargo_finished: data.cargo_finished,
+        });
         // Never report a verified publication as failed just because diagnostics failed.
         if let Err(e) = persist(&file, data) {
             eprintln!("Warning: could not finalize build diagnostics: {e}");
@@ -638,10 +747,11 @@ pub fn inspect(
         .as_mut()
         .map(|s| std::mem::take(&mut s.samples))
         .unwrap_or_default();
-    let estimate = opts
+    let forecast = opts
         .plan
-        .then(|| estimate(&samples, &changes, &profile(cfg, old, inputs)))
-        .flatten();
+        .then(|| estimate(&samples, &changes, &profile(cfg, old, inputs)));
+    let estimate = forecast.and_then(Result::ok);
+    let gap = forecast.and_then(Result::err);
     let decision = opts.plan.then(|| {
         plan::decide(
             cfg,
@@ -657,10 +767,19 @@ pub fn inspect(
         .as_ref()
         .and_then(|r| r.as_ref().ok())
         .and_then(|s| s.as_deref());
+    let scope = match backend {
+        "cargo" => "Cargo artifacts only. External packaging and installation are unchecked.",
+        "swiftpm" => "SwiftPM product and declared resources only. Installation is unchecked.",
+        "managed_app" => {
+            "Managed app and recorded products. A running process may still use an older image."
+        }
+        _ => "External builder outputs.",
+    };
     if opts.json {
         println!(
             "{}",
             serde_json::json!({
+                "verification_scope":scope,
                 "schema": 1, "status": state, "backend":backend, "builder":env!("SMART_BUILD_REVISION"),
                 "builder_version": env!("CARGO_PKG_VERSION"), "builder_source":versions::source(),
                 "builder_policy": {"minimum":cfg.minimum_smart_build,"pinned":inputs.contains_key(Path::new("<builder>"))},
@@ -669,12 +788,13 @@ pub fn inspect(
                 "inspection": if opts.installed.is_some() {"selected_copy"} else {"project"},
                 "plan": opts.plan.then(|| serde_json::json!({
                     "decision":decision, "impact":impact,
+                    "tracked_outside_snapshot": worktree.as_ref().map(|w| &w.outside),
                     "cargo_bins":cfg.cargo_bins(), "cdylib":cfg.cdylib.is_some(),
                     "managed_app":cfg.app.is_some(),
                     "changed_rust_tools":tools, "sdk_build":sdk_build, "sdk_changed":sdk_changed,
                     "swift_host":cfg.app.as_ref().is_some_and(|a| !a.swift.is_empty()),
                     "self_test_configured":cfg.app.as_ref().is_some_and(|a| !a.self_test.is_empty()),
-                    "estimate": estimate, "jobs": cfg.jobs
+                    "estimate": estimate, "estimate_unavailable":gap, "jobs": cfg.jobs
                 })),
                 "inputs_match": old.map(|_| changes.is_empty()), "worktree":worktree, "built_from":origin,
                 "profile": if opts.debug {"dev"} else {"release"},
@@ -701,8 +821,24 @@ pub fn inspect(
                 env!("SMART_BUILD_REVISION")
             );
         }
+        println!("Scope: {scope}");
+        if state == "no_receipt" {
+            println!(
+                "No receipt for this configuration. Check the target and profile. Use --feedback to list recorded attempts."
+            );
+        }
         if let Some(current) = worktree {
             current.describe("Current Git");
+            if current.other_tracked_changes > 0 {
+                println!(
+                    "Other tracked changes fall outside the current input snapshot. Declare any embedded files in recipe inputs."
+                );
+                if opts.plan {
+                    for path in current.outside {
+                        println!("  Outside snapshot: {path:?}");
+                    }
+                }
+            }
         }
         if opts.status
             && let Some(built) = origin.and_then(|source| source.git.as_ref())
@@ -715,6 +851,28 @@ pub fn inspect(
             );
         }
         if let (Some(decision), Some(impact)) = (decision, impact) {
+            if cfg.app.is_some() {
+                let rust = match &tools {
+                    None => "unconfirmed".to_owned(),
+                    Some(names) if names.is_empty() => "unchanged".to_owned(),
+                    Some(names) => format!("changed ({})", names.join(", ")),
+                };
+                let sdk = match sdk_changed {
+                    None => "unconfirmed",
+                    Some(true) => "changed",
+                    Some(false) => "unchanged",
+                };
+                println!(
+                    "Rust tools {rust}. SDK {sdk}. Cargo to check: {}. Expected reuse: {} ({} Swift).",
+                    decision.cargo_check.len(),
+                    decision.reuse.len(),
+                    decision
+                        .reuse
+                        .iter()
+                        .filter(|n| n.starts_with("<swift-"))
+                        .count()
+                );
+            }
             decision.describe(&impact);
             if decision.action != "up_to_date" {
                 println!("Configured recipe (conditional):");
@@ -723,10 +881,10 @@ pub fn inspect(
             if let Some(estimate) = estimate {
                 println!("{estimate}");
             }
-            if sdk_changed == Some(true) {
-                println!("SDK build changed since the last successful build.");
+            if let Some(reason) = gap {
+                println!("No estimate: {reason}.");
             }
-            if let Some(tools) = tools.filter(|names| !names.is_empty()) {
+            if let Some(tools) = tools.filter(|names| cfg.app.is_none() && !names.is_empty()) {
                 println!(
                     "Tool versions changed since the last build: {}",
                     tools.join(", ")
@@ -746,6 +904,11 @@ pub fn inspect(
         }
         if let Some(n) = bundle_files {
             println!("Installed app: verified signature, identity and all {n} files.");
+            if state == "inputs_changed" {
+                println!(
+                    "This verified copy differs from the current inputs. Build to deliver the changes."
+                );
+            }
         }
         if let Some(products) = products {
             products.describe();
@@ -803,10 +966,35 @@ pub fn inspect(
                 }
             }
             if let Some(summary) = last {
-                println!(
-                    "Last attempt: {} at {}. Components built: {}, reused: {}.",
-                    summary.outcome, summary.phase, summary.built, summary.reused
-                );
+                println!("Last attempt: {} at {}.", summary.outcome, summary.phase);
+                if matches!(backend, "cargo" | "managed_app") {
+                    println!(
+                        "Components built: {}, reused: {}.",
+                        summary.built, summary.reused
+                    );
+                }
+                if let Some(reason) = &summary.reason {
+                    println!("  Failure: {reason}.");
+                }
+                if let Some(child) = summary.child {
+                    if let Some(sig) = child.signal {
+                        println!("  Child terminated by signal {sig}.");
+                    }
+                    if let Some(code) = child.code {
+                        println!("  Child exited with code {code}.");
+                    }
+                }
+                for (phase, budget) in &summary.budgets {
+                    let jobs = |n: Option<std::num::NonZeroUsize>| {
+                        n.map_or_else(|| "auto".to_owned(), |x| x.to_string())
+                    };
+                    println!(
+                        "  {phase} jobs: requested {}, effective {} ({})",
+                        jobs(budget.requested),
+                        jobs(budget.effective),
+                        budget.reason
+                    );
+                }
                 for action in ["built", "reused", "installed"] {
                     let names: Vec<_> = summary
                         .cargo_products

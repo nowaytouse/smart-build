@@ -151,6 +151,9 @@ fn read_only_reports_keep_attempts_separate_and_respect_writer_lock() {
     assert_eq!(failed["status"], "inputs_changed");
     assert_eq!(failed["last_attempt"]["outcome"], "failed");
     assert_eq!(failed["last_attempt"]["phase"], "cargo");
+    assert_eq!(failed["last_attempt"]["reason"], "cargo_build");
+    assert_eq!(failed["last_attempt"]["cargo_finished"], false);
+    assert!(failed["last_attempt"]["child"]["code"].is_number());
     assert_eq!(failed["recent_builds"].as_array().unwrap().len(), 2);
     assert_eq!(failed["recent_builds"][0]["reused"], 1);
     assert_eq!(failed["history"]["sample_count"], 2);
@@ -506,6 +509,123 @@ fn installed_delivery_survives_evicted_build_products() {
 }
 
 #[test]
+fn preflight_error_has_private_events_without_a_build() {
+    let tmp = project();
+    let root = tmp.path();
+    fs::write(root.join("SmartBuild.toml"), "private_canary = true").unwrap();
+    cli(root, &["--events", "rejected.jsonl"], false);
+    let text = fs::read_to_string(root.join("rejected.jsonl")).unwrap();
+    let row: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(row["event"], "finish");
+    assert_eq!(row["phase"], "preflight");
+    assert_eq!(row["reason"], "recipe");
+    assert!(!text.contains("private_canary"));
+    assert!(cli(root, &["--feedback"], true).contains("no_history"));
+    assert!(!root.join(".smart-build").exists());
+    fs::create_dir(root.join(".smart-build")).unwrap();
+    fs::write(root.join(".smart-build/receipt.json"), "private_canary").unwrap();
+    let out = cli(root, &["--feedback"], true);
+    assert!(out.contains("receipt_only") && !out.contains("private_canary"));
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_cargo_retains_the_receipt_and_records_the_cause() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = project();
+    let root = tmp.path();
+    let mut recipe = "inputs=['src','Cargo.toml','Cargo.lock']\n".to_owned();
+    if cfg!(target_os = "macos") {
+        recipe.push_str("bins=['worker']\n[app]\nname='Demo'\nidentifier='test.example.demo'\nself_test=['test']");
+    }
+    fs::write(root.join("SmartBuild.toml"), recipe).unwrap();
+    cli(root, &[], true);
+    let receipt = root.join(if cfg!(target_os = "macos") {
+        ".smart-build/app-Demo.json"
+    } else {
+        ".smart-build/receipt.json"
+    });
+    let original = fs::read(&receipt).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main(){}").unwrap();
+    let tools = root.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let mock = tools.join("cargo");
+    let path = std::env::join_paths(
+        std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    for (name, action, reason) in [
+        ("signal", "kill -TERM $$", "child_signal"),
+        ("incomplete", "exit 0", "cargo_incomplete"),
+        ("broken", "echo '{'", "cargo_stream"),
+        ("exit", "exit 42", "child_exit"),
+    ] {
+        fs::write(&mock,format!("#!/bin/sh\nif [ \"$1\" != build ]; then echo cargo; exit 0; fi\necho '    Blocking waiting for file lock on private_canary' >&2\n{action}\n")).unwrap();
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_smart-build"))
+            .current_dir(root)
+            .env("PATH", &path)
+            .args(["--events", name])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(reason) && stderr.contains("private_canary"),
+            "{stderr}"
+        );
+        let text = fs::read_to_string(root.join(name)).unwrap();
+        assert!(
+            !text.contains("private_canary") && text.contains("lock_wait"),
+            "{text}"
+        );
+        let row: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(row["event"], "finish");
+        assert_eq!(row["reason"], reason);
+        assert_eq!(row["detail"], "failed");
+        if name == "signal" {
+            assert_eq!(row["child"]["signal"], 15);
+        }
+        if name == "exit" {
+            assert_eq!(row["child"]["code"], 42);
+        }
+        assert_eq!(fs::read(&receipt).unwrap(), original);
+        cli(root, &["--verify"], true);
+    }
+    cli(root, &[], true);
+    let other = tempfile::tempdir().unwrap();
+    let args = ["--feedback", ".", other.path().to_str().unwrap()];
+    let text = cli(root, &args, true);
+    let feedback: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        !text.contains("worker")
+            && !text.contains("private_canary")
+            && !text.contains("started_unix_ms")
+            && !text.contains("smart build ")
+    );
+    let target = &feedback["projects"][0]["targets"][0];
+    assert_eq!(target["failed"], 4);
+    assert_eq!(
+        target["attempts"][0]["outcome"],
+        if cfg!(target_os = "macos") {
+            "deployed"
+        } else {
+            "verified"
+        }
+    );
+    assert_eq!(target["attempts"][1]["cargo_lock_observed"], true);
+    assert_eq!(feedback["projects"][1]["status"], "no_history");
+    std::os::unix::fs::symlink(receipt, root.join(".smart-build/private_canary.last.json"))
+        .unwrap();
+    let text = cli(root, &args, false);
+    assert!(
+        text.contains("unreadable")
+            && text.contains("no_history")
+            && !text.contains("private_canary")
+    );
+}
+
+#[test]
 fn build_events_are_jsonl_and_cannot_overwrite_a_prior_log() {
     let tmp = project();
     let root = tmp.path();
@@ -523,6 +643,17 @@ fn build_events_are_jsonl_and_cannot_overwrite_a_prior_log() {
             && x["detail"] == "worker")
     );
     assert_eq!(rows.last().unwrap()["detail"], "verified");
+    let budget = &rows.iter().find(|x| x["event"] == "budget").unwrap()["budget"];
+    assert_eq!(budget["requested"], 2);
+    assert!(matches!(budget["effective"].as_u64(), Some(1 | 2)));
+    let recorded = report(root, &["--status"], true);
+    assert_eq!(&recorded["last_attempt"]["budgets"][0][1], budget);
+    assert!(
+        recorded["verification_scope"]
+            .as_str()
+            .unwrap()
+            .contains("External packaging")
+    );
     assert!(!text.contains("smart build "));
     cli(root, &args, false);
     assert_eq!(fs::read_to_string(log).unwrap(), text);
@@ -554,6 +685,35 @@ fn build_events_are_jsonl_and_cannot_overwrite_a_prior_log() {
     assert!(rows.next().unwrap()["remaining_ms"].as_u64().is_some());
     assert!(rows.find(|r| r["event"] == "cargo_built").unwrap()["remaining_ms"].is_null());
     assert!(rows.all(|r| r["remaining_ms"].is_null()));
+}
+
+#[test]
+fn plan_tracks_embedded_templates_and_rule_sources_but_not_notes() {
+    let tmp = project();
+    let root = tmp.path();
+    fs::write(
+        root.join("SmartBuild.toml"),
+        "inputs=['src','Cargo.toml','Cargo.lock','assets','rules']",
+    )
+    .unwrap();
+    fs::write(root.join("src/main.rs"),r#"fn main(){println!("{} {}",include_str!("../assets/template"),include_str!("../rules/list"));}"#).unwrap();
+    for file in ["assets/template", "rules/list"] {
+        let p = root.join(file);
+        fs::create_dir(p.parent().unwrap()).unwrap();
+        fs::write(p, "original").unwrap();
+    }
+    cli(root, &[], true);
+    fs::write(root.join("notes.md"), "edit").unwrap();
+    cli(root, &["--check"], true);
+    for file in ["assets/template", "rules/list"] {
+        fs::write(root.join(file), "updated").unwrap();
+        let plan = report(root, &["--plan"], true);
+        assert_eq!(plan["status"], "inputs_changed");
+        assert!(plan["plan"]["impact"][file].is_array());
+        cli(root, &["--check"], false);
+        cli(root, &[], true);
+        cli(root, &["--check"], true);
+    }
 }
 
 #[test]
@@ -590,6 +750,17 @@ fn worktree_status_distinguishes_dirty_build_inputs_from_later_edits() {
     let built = report(root, &["--check"], true);
     assert_eq!(built["built_from"]["git"]["changed_inputs"], 1);
     assert_eq!(built["built_from"]["git"]["other_tracked_changes"], 1);
+    let plan = report(root, &["--plan"], true);
+    assert_eq!(
+        plan["plan"]["tracked_outside_snapshot"],
+        serde_json::json!(["notes.md"])
+    );
+    assert!(plan["plan"]["estimate_unavailable"].is_string());
+    assert!(
+        !fs::read_to_string(root.join(".smart-build/receipt.json"))
+            .unwrap()
+            .contains("notes.md")
+    );
     assert_eq!(built["built_from"]["git"]["cargo_lock_modified"], true);
     fs::write(&lock, content).unwrap();
     let changed = report(root, &["--check"], false);

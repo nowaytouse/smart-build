@@ -109,7 +109,15 @@ pub(super) fn decide(
         ..Default::default()
     };
     let Some(app) = cfg.app.as_ref() else {
-        plan.reason = "Project backend determines freshness".into();
+        if cfg.swift_package.is_some() {
+            plan.action = "check_with_swiftpm";
+            plan.reason = "SwiftPM decides which sources need compilation".into();
+        } else if cfg.external.is_some() {
+            plan.reason = "External builder determines freshness".into();
+        } else {
+            plan.action = "check_with_cargo";
+            plan.reason = "Cargo decides which targets need compilation".into();
+        }
         return plan;
     };
     plan.deploy = true;
