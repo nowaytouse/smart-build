@@ -709,7 +709,12 @@ fn plan_tracks_embedded_templates_and_rule_sources_but_not_notes() {
         fs::write(root.join(file), "updated").unwrap();
         let plan = report(root, &["--plan"], true);
         assert_eq!(plan["status"], "inputs_changed");
-        assert!(plan["plan"]["impact"][file].is_array());
+        let impact = plan["plan"]["impact"].as_object().unwrap();
+        assert_eq!(impact.len(), 1, "{impact:?}");
+        let (changed, consumers) = impact.iter().next().unwrap();
+        assert_eq!(Path::new(changed), Path::new(file));
+        let worker = format!("worker{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(consumers, &serde_json::json!([worker]));
         cli(root, &["--check"], false);
         cli(root, &[], true);
         cli(root, &["--check"], true);
