@@ -8,7 +8,7 @@ repository = "https://github.com/nowaytouse/smart-build"
 publish = false
 
 [dependencies]
-object = { version = "0.40", default-features = false, features = ["std", "read_core", "macho", "pe", "elf", "unaligned"] }
+object = { version = "0.41", default-features = false, features = ["std", "read_core", "macho", "pe", "elf", "unaligned"] }
 anyhow = "1"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
@@ -16,7 +16,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 toml = "1"
-walkdir = "2"
+walkdir = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
