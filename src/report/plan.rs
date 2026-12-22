@@ -143,6 +143,7 @@ pub(super) fn decide(
             ..Default::default()
         };
     }
+    #[cfg(target_os = "macos")]
     let rust: BTreeSet<String> = r
         .outputs
         .keys()
@@ -176,8 +177,6 @@ pub(super) fn decide(
     if state == "verified" && proven {
         plan.action = "up_to_date";
         plan.reason = "Inputs and delivery match. Freshness will be checked again".into();
-        plan.cargo_check.clear();
-        plan.reuse = rust;
         plan.sign = false;
         plan.self_test = false;
         plan.deploy = false;

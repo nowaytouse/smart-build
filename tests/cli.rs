@@ -311,6 +311,42 @@ fn changing_one_bin_keeps_the_other_bin_reusable() {
     let worker = format!("worker{}", std::env::consts::EXE_SUFFIX);
     assert_eq!(status["last_attempt"]["cargo_products"][&helper], "built");
     assert_eq!(status["last_attempt"]["cargo_products"][&worker], "reused");
+    assert_eq!(
+        status["last_attempt"]["cargo_rebuild_dependency_changes"],
+        plan["changed_dependencies_by_product"]
+    );
+}
+
+#[test]
+fn cargo_rebuild_with_no_recorded_dependency_change_is_visible() {
+    let tmp = project();
+    let root = tmp.path();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() { println!("{:?}", option_env!("SYNTHETIC_VERSION")); }"#,
+    )
+    .unwrap();
+    cli(root, &[], true);
+    let first = report(root, &["--plan"], true);
+    assert!(first["last_attempt"]["cargo_rebuild_dependency_changes"].is_null());
+    assert_eq!(
+        first["changed_dependencies_by_product"],
+        serde_json::json!({})
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_smart-build"))
+        .current_dir(root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("SYNTHETIC_VERSION", "untracked-value")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let last = &report(root, &["--status"], true)["last_attempt"];
+    let worker = format!("worker{}", std::env::consts::EXE_SUFFIX);
+    assert_eq!(last["cargo_products"][&worker], "built");
+    assert_eq!(last["cargo_rebuild_dependency_changes"][&worker], 0);
+    assert!(cli(root, &["--status"], true).contains("no recorded dependency changes"));
+    assert!(!cli(root, &["--feedback"], true).contains("worker"));
 }
 
 #[test]
@@ -947,6 +983,7 @@ fn evicted_workers_are_selected_by_cargo_evidence_and_revision_policy() {
     let initial = report(root, &["--plan"], true);
     let plan = &initial["plan"]["decision"];
     assert_eq!(plan["action"], "up_to_date", "{initial}");
+    assert_eq!(plan["cargo_check"], serde_json::json!(["aux", "worker"]));
     assert_eq!(plan["self_test"], false);
     assert_eq!(plan["deploy"], false);
     assert_eq!(plan["sign"], false);
@@ -963,6 +1000,15 @@ fn evicted_workers_are_selected_by_cargo_evidence_and_revision_policy() {
     assert_eq!(r["source_revision"], r["installed_revision"]);
     assert_eq!(r["last_attempt"]["self_test_passed"], true);
     assert_eq!(r["artifacts"]["missing"], 2);
+    let after = report(root, &["--plan"], true);
+    assert_eq!(
+        after["plan"]["decision"]["cargo_check"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        after["plan"]["decision"]["reuse"],
+        serde_json::json!(["aux", "worker"])
+    );
     assert!(!target.exists());
     let path = root.join(".smart-build/app-Demo.json");
     let receipt = fs::read(&path).unwrap();

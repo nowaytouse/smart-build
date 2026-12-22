@@ -155,7 +155,10 @@ deployments, unrecognized directories and Cargo's target tree alone.
 
 Use `plan.decision` for expected work and `plan.impact` for the last recorded
 consumers of each changed input. An empty list means there is no per-product
-evidence. Even an up-to-date forecast requires a fresh check at execution.
+evidence. An `up_to_date` app can still have targets in
+`plan.decision.cargo_check`. Cargo will check their freshness before Smart
+Build decides whether the app needs packaging. Products selected for direct
+reuse from a verified installation skip that Cargo check.
 `builder_source` distinguishes the first CLI on PATH from an explicit path.
 
 For automation, `--plan`, `--status` and `--check` accept `--json`. Read the
@@ -250,6 +253,15 @@ is absent. Phase medians use that type and exclude missing timings. JSON
 retains the aggregate median and adds `history.groups` and `latest_kind`. The last
 attempt records the active phase and reports each verified Cargo product as
 `built`, `reused` or `installed`.
+
+`last_attempt.cargo_rebuild_dependency_changes` counts changed inputs for
+each rebuilt product previously recorded at the same path with known Cargo
+dependencies. It uses the receipt from before that attempt. A zero means
+Cargo rebuilt the product even though none of its recorded inputs changed.
+`--status` lists these products. Check build script triggers, environment
+variables, toolchain changes and missing cache files. The count cannot
+establish Cargo's exact reason for rebuilding. Products with no prior
+dependency evidence are omitted.
 
 For a known input change, `--plan --json` reports `plan.estimate` when at
 least two successes match the builder, recipe, Swift fingerprints, jobs,

@@ -373,6 +373,7 @@ pub fn build(
     let installed = Products::default();
     let mut products = Products::default();
     let mut cached = Vec::new();
+    let changes = report::dependency_changes(old, inputs);
     // Commit each verified Cargo step independently. A later cdylib failure
     // must not leave stale cache evidence for freshly rebuilt executables.
     let cache = Path::new(STATE).join("cargo.json");
@@ -391,14 +392,20 @@ pub fn build(
             }
             persist(&cache, &known)?;
             for path in files.keys() {
-                attempt.cargo_product(
-                    path,
-                    if cached.contains(path) {
-                        "reused"
-                    } else {
-                        "built"
-                    },
-                );
+                if cached.contains(path) {
+                    attempt.cargo_product(path, "reused");
+                    continue;
+                }
+                attempt.cargo_product(path, "built");
+                if old.is_some_and(|r| r.outputs.contains_key(path))
+                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && let Some(&count) = changes.get(name)
+                {
+                    attempt
+                        .data
+                        .cargo_rebuild_dependency_changes
+                        .insert(name.to_owned(), count);
+                }
             }
             outputs.extend(files);
             Ok(())

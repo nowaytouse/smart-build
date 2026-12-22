@@ -42,6 +42,8 @@ pub struct Summary {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cargo_products: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cargo_rebuild_dependency_changes: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub swift_products: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub self_test_ms: BTreeMap<String, u64>,
@@ -679,6 +681,23 @@ fn describe(cfg: &Recipe, opts: &Options, previous: Option<&Receipt>) -> Result<
     Ok(())
 }
 
+// A zero count requires prior dependency evidence. Missing evidence stays absent.
+pub fn dependency_changes<'a>(
+    old: Option<&'a Receipt>,
+    inputs: &Hashes,
+) -> BTreeMap<&'a str, usize> {
+    let mut counts = BTreeMap::<&str, usize>::new();
+    if let Some(r) = old {
+        for (path, products) in &r.consumers {
+            let changed = inputs.get(path) != r.inputs.get(path);
+            for name in products {
+                *counts.entry(name).or_default() += usize::from(changed);
+            }
+        }
+    }
+    counts
+}
+
 pub fn inspect(
     cfg: &Recipe,
     opts: &Options,
@@ -698,16 +717,8 @@ pub fn inspect(
         .zip(origin.and_then(|o| o.sdk_build.as_ref()))
         .map(|(now, saved)| now != saved);
     let changes = changes(old, inputs, !opts.json);
-    let mut affected = BTreeMap::<&str, usize>::new();
-    if let Some(r) = old {
-        for (path, products) in &r.consumers {
-            if inputs.get(path) != r.inputs.get(path) {
-                for name in products {
-                    *affected.entry(name).or_default() += 1;
-                }
-            }
-        }
-    }
+    let mut affected = dependency_changes(old, inputs);
+    affected.retain(|_, count| *count > 0);
     let products = old
         .zip(cfg.app.as_ref())
         .map(|(r, a)| inspection::Products::inspect(r, a));
@@ -1004,6 +1015,17 @@ pub fn inspect(
                     if !names.is_empty() {
                         println!("  Rust products ({action}): {}", names.join(", "));
                     }
+                }
+                let unexplained: Vec<_> = summary
+                    .cargo_rebuild_dependency_changes
+                    .iter()
+                    .filter_map(|(name, &count)| (count == 0).then_some(name.as_str()))
+                    .collect();
+                if !unexplained.is_empty() {
+                    println!(
+                        "  Cargo rebuilt with no recorded dependency changes: {}. Check build scripts, environment, toolchain and cache state.",
+                        unexplained.join(", ")
+                    );
                 }
                 if !summary.self_test_ms.is_empty() {
                     println!("  Self-test details (overlapping timings, not additive):");
