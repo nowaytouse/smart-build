@@ -85,15 +85,18 @@ impl Products {
         result
     }
 
-    pub fn describe(&self) {
+    pub fn describe(&self) -> Result<()> {
         if self.total != 0 {
-            println!(
+            reportln!(
                 "Build products: {}/{} verified. State: {}",
-                self.verified, self.total, self.state
+                self.verified,
+                self.total,
+                self.state
             );
         }
         for issue in &self.issues {
-            println!("  {}: {}", issue.component, issue.reason);
+            reportln!("  {}: {}", issue.component, issue.reason);
         }
+        Ok(())
     }
 }

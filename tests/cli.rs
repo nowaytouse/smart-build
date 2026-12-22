@@ -113,6 +113,33 @@ fn automatic_inputs_follow_the_cargo_workspace_layout() {
 }
 
 #[test]
+fn closed_report_pipe_is_quiet_and_preserves_check_failure() {
+    let tmp = project();
+    for (args, code) in [
+        (&["--plan"][..], 0),
+        (&["--status", "--json"], 0),
+        (&["--feedback"], 0),
+        (&["--versions"], 0),
+        (&["--check", "--json"], 1),
+    ] {
+        // Close the consumer first so even a short report deterministically hits EPIPE.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(env!("CARGO_BIN_EXE_smart-build"))
+            .current_dir(tmp.path())
+            .args(args)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_NET_OFFLINE", "true")
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+    }
+    assert!(!tmp.path().join(".smart-build").exists());
+}
+
+#[test]
 fn read_only_reports_keep_attempts_separate_and_respect_writer_lock() {
     let tmp = project();
     let root = tmp.path();

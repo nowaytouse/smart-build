@@ -76,7 +76,7 @@ pub(crate) fn manage(a: &Bundle, remove: Option<&str>) -> Result<()> {
             }
         }
     }
-    println!(
+    reportln!(
         "{STATE}: {} logical bytes (excludes Cargo target)",
         sizes.values().sum::<u64>()
     );
@@ -89,7 +89,7 @@ pub(crate) fn manage(a: &Bundle, remove: Option<&str>) -> Result<()> {
                 Err(error) => format!("(protected) {error}. Keep for manual review"),
             },
         };
-        println!(
+        reportln!(
             "  {name}: {bytes} bytes ({:.1} MiB) {status}",
             bytes as f64 / 1048576.
         );

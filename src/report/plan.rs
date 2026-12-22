@@ -53,8 +53,8 @@ pub(super) struct Decision {
 }
 
 impl Decision {
-    pub fn describe(&self, impact: &Consumers) {
-        println!(
+    pub fn describe(&self, impact: &Consumers) -> Result<()> {
+        reportln!(
             "Expected: {}. {}",
             self.action.replace('_', " ").to_uppercase(),
             self.reason
@@ -65,7 +65,7 @@ impl Decision {
             } else {
                 names.join(", ")
             };
-            println!("  {} -> {detail}", path.display());
+            reportln!("  {} -> {detail}", path.display());
         }
         for (label, items) in [
             ("Expected reuse", &self.reuse),
@@ -76,7 +76,7 @@ impl Decision {
             ),
         ] {
             if !items.is_empty() {
-                println!(
+                reportln!(
                     "  {label} ({}): {}",
                     items.len(),
                     items.iter().cloned().collect::<Vec<_>>().join(", ")
@@ -85,13 +85,14 @@ impl Decision {
         }
         if self.deploy || self.action == "up_to_date" {
             let step = |yes| if yes { "expected" } else { "not needed" };
-            println!(
+            reportln!(
                 "  Signing: {}. Self-test: {}. Deployment: {}.",
                 step(self.sign),
                 step(self.self_test),
                 step(self.deploy)
             );
         }
+        Ok(())
     }
 }
 

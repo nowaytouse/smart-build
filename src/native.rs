@@ -272,7 +272,7 @@ impl Mac {
         } else {
             "named identity"
         };
-        println!(
+        reportln!(
             "{} nested apps, {} locales, {signing}",
             self.helpers.len(),
             self.catalogs.len()

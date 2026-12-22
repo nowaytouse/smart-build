@@ -10,6 +10,21 @@ use std::{
 };
 use walkdir::WalkDir;
 
+// A reader such as head can close a report early. Keep the inspection's own
+// exit status, including a failed --check. Builds retain their normal output.
+fn report_line(line: std::fmt::Arguments<'_>) -> Result<()> {
+    if let Err(error) = writeln!(std::io::stdout().lock(), "{line}")
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+macro_rules! reportln {
+    ($($args:tt)*) => { crate::report_line(format_args!($($args)*))? };
+}
+
 #[cfg(target_os = "macos")]
 mod app;
 mod cargo;
@@ -484,11 +499,11 @@ fn project_lock(state: &Path, read_only: bool) -> Result<Option<fs::File>> {
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
     let mut opts = Options::parse();
-    if opts.versions {
-        versions::show();
-        return ExitCode::SUCCESS;
-    }
     let run = (|| -> Result<bool> {
+        if opts.versions {
+            versions::show()?;
+            return Ok(true);
+        }
         if let Some(projects) = &opts.feedback {
             return feedback::show(projects);
         }
@@ -514,10 +529,12 @@ fn main() -> std::process::ExitCode {
                     _ => "blocked",
                 };
                 let reason = feedback::reason(&err);
-                println!(
+                if let Err(error) = report_line(format_args!(
                     "{}",
                     serde_json::json!({"schema":1, "status":status, "reason":reason})
-                );
+                )) {
+                    eprintln!("Error writing report: {error}");
+                }
             }
             eprintln!("Error: {err:#} [{}]", feedback::reason(&err));
             if !opts.json
@@ -525,8 +542,9 @@ fn main() -> std::process::ExitCode {
                     err.downcast_ref::<Blocked>().map(|b| b.0),
                     Some("builder_version" | "builder_pin")
                 )
+                && let Err(error) = versions::show()
             {
-                versions::show();
+                eprintln!("Error writing versions: {error}");
             }
             ExitCode::FAILURE
         }
@@ -545,7 +563,7 @@ fn execute(opts: &Options, pending: &mut Option<PathBuf>) -> Result<bool> {
     if let Some(path) = &opts.verify_binary {
         let target = opts.target.as_deref().context("missing --target")?;
         image::verify(path, target, false)?;
-        println!("Native image verified for {target}: {}", path.display());
+        reportln!("Native image verified for {target}: {}", path.display());
         return Ok(true);
     }
     let (mut cfg, recipe_hash): (Recipe, _) = if config.try_exists()? {
@@ -637,7 +655,7 @@ fn execute(opts: &Options, pending: &mut Option<PathBuf>) -> Result<bool> {
         #[cfg(target_os = "macos")]
         if let Some(e) = &cfg.external {
             app::audit(e)?;
-            println!("External signature and {} images verified", e.images.len());
+            reportln!("External signature and {} images verified", e.images.len());
             return Ok(true);
         }
         ensure!(
@@ -655,7 +673,7 @@ fn execute(opts: &Options, pending: &mut Option<PathBuf>) -> Result<bool> {
                 opts.installed.as_deref().unwrap_or(&a.destination()),
             )?;
         }
-        println!("Recorded artifacts verified. Source freshness not checked.");
+        reportln!("Recorded artifacts verified. Source freshness not checked.");
         return Ok(true);
     }
     let before = inputs(&cfg, &config).context(Blocked("inputs"))?;
@@ -671,7 +689,10 @@ fn execute(opts: &Options, pending: &mut Option<PathBuf>) -> Result<bool> {
         return report::inspect(&cfg, opts, &receipt, previous.as_ref(), &before, &config);
     }
     let origin = provenance::Origin::capture(&cfg, &before, &config)?;
-    let changes = report::changes(previous.as_ref(), &before, true);
+    let changes = report::changes(previous.as_ref(), &before, |line| {
+        println!("{line}");
+        Ok(())
+    })?;
     let prior = report::prior(&receipt);
     let profile = if opts.force || opts.stage || opts.adopt {
         String::new()

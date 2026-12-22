@@ -76,8 +76,8 @@ impl Worktree {
         Some(state)
     }
 
-    pub fn describe(&self, label: &str) {
-        println!(
+    pub fn describe(&self, label: &str) -> String {
+        format!(
             "{label} {}: {} uncommitted inputs, {} other tracked changes{}",
             self.head,
             self.changed_inputs,
@@ -87,7 +87,7 @@ impl Worktree {
             } else {
                 ""
             }
-        );
+        )
     }
 }
 
@@ -135,7 +135,7 @@ impl Origin {
         let rust = cfg.cargo_bins() || cfg.cdylib.is_some();
         let git = Worktree::read(inputs, config);
         if let Some(state) = &git {
-            state.describe("Build source");
+            println!("{}", state.describe("Build source"));
         }
         Ok(Self {
             builder: env!("CARGO_PKG_VERSION").into(),

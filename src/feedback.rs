@@ -258,7 +258,7 @@ pub fn show(projects: &[PathBuf]) -> Result<bool> {
             }
         });
     }
-    println!(
+    reportln!(
         "{}",
         json!({"schema":1,"reader_version":env!("CARGO_PKG_VERSION"),"projects":rows})
     );

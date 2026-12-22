@@ -66,9 +66,9 @@ fn recorded_version(path: &Path) -> Option<String> {
     versions.next().is_none().then(|| version.to_owned())
 }
 
-pub fn show() {
+pub fn show() -> Result<()> {
     let current = env::current_exe().ok();
-    println!(
+    reportln!(
         "Running {} ({}) at {:?}",
         env!("CARGO_PKG_VERSION"),
         env!("SMART_BUILD_REVISION"),
@@ -89,7 +89,7 @@ pub fn show() {
     let mut seen = std::collections::BTreeSet::new();
     let mut candidates = on_path().map(|p| ("PATH", p)).peekable();
     if let Some((_, path)) = candidates.peek() {
-        println!("First absolute PATH match: {path:?}");
+        reportln!("First absolute PATH match: {path:?}");
     }
     for (source, path) in candidates.chain(
         [("Cargo", cargo), ("project", local)]
@@ -100,6 +100,7 @@ pub fn show() {
             continue;
         }
         let label = recorded_version(&path).unwrap_or_else(|| "unavailable".into());
-        println!("{source}: {path:?} (Cargo record: {label}, not executed)");
+        reportln!("{source}: {path:?} (Cargo record: {label}, not executed)");
     }
+    Ok(())
 }
