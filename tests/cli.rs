@@ -140,6 +140,41 @@ fn closed_report_pipe_is_quiet_and_preserves_check_failure() {
 }
 
 #[test]
+fn closed_progress_pipes_do_not_interrupt_builds_or_mask_errors() {
+    let tmp = project();
+    let root = tmp.path();
+    let closed = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        writer
+    };
+    for (file, code, outcome) in [("good.jsonl", 0, "verified"), ("bad.jsonl", 1, "failed")] {
+        if code != 0 {
+            fs::write(root.join("src/main.rs"), "fn main( {").unwrap();
+        }
+        let status = Command::new(env!("CARGO_BIN_EXE_smart-build"))
+            .current_dir(root)
+            .args(["--events", file])
+            .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_NET_OFFLINE", "true")
+            .stdout(closed())
+            .stderr(closed())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(code));
+        let lines = fs::read_to_string(root.join(file)).unwrap();
+        let last: serde_json::Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+        assert_eq!(last["event"], "finish");
+        assert_eq!(last["detail"], outcome);
+        assert_eq!(
+            report(root, &["--status"], true)["last_attempt"]["outcome"],
+            outcome
+        );
+        cli(root, &["--verify"], true);
+    }
+}
+
+#[test]
 fn read_only_reports_keep_attempts_separate_and_respect_writer_lock() {
     let tmp = project();
     let root = tmp.path();
@@ -152,6 +187,7 @@ fn read_only_reports_keep_attempts_separate_and_respect_writer_lock() {
     cli(root, &[], true);
     let first = report(root, &["--check"], true);
     assert_eq!(first["status"], "verified");
+    assert!(first["next_step"].is_null());
     assert_eq!(first["last_attempt"]["built"], 1);
     assert!(first["last_attempt"]["phase_ms"]["cargo"].is_number());
     cli(root, &[], true);
@@ -176,6 +212,16 @@ fn read_only_reports_keep_attempts_separate_and_respect_writer_lock() {
     cli(root, &[], false);
     let failed = report(root, &["--check"], false);
     assert_eq!(failed["status"], "inputs_changed");
+    assert!(
+        failed["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("smart-build")
+    );
+    let text = cli(root, &["--status"], true);
+    assert!(text.starts_with("Inputs changed"), "{text}");
+    assert!(text.contains("cargo_build") && text.contains("--status --json"));
+    assert!(!text.contains("Median ") && !text.contains("successful builds by type"));
     assert_eq!(failed["last_attempt"]["outcome"], "failed");
     assert_eq!(failed["last_attempt"]["phase"], "cargo");
     assert_eq!(failed["last_attempt"]["reason"], "cargo_build");
@@ -304,6 +350,12 @@ fn cargo_receipt_tracks_input_drift_and_output_tampering() {
         .join(format!("worker{}", std::env::consts::EXE_SUFFIX));
     fs::write(bin, "damaged").unwrap();
     assert!(cli(root, &["--verify"], false).contains("artifact changed"));
+    let error = report(root, &["--check"], false);
+    assert_eq!(error["artifact_issue"]["reason"], "changed");
+    assert_eq!(
+        error["artifact_issue"]["component"],
+        format!("worker{}", std::env::consts::EXE_SUFFIX)
+    );
     fs::write(root.join("src/main.rs"), "fn main(){}").unwrap();
     cli(root, &[], true);
     fs::write(
@@ -313,6 +365,89 @@ fn cargo_receipt_tracks_input_drift_and_output_tampering() {
     )
     .unwrap();
     assert!(cli(root, &[], false).contains("changed artifact"));
+}
+
+#[test]
+fn incomplete_build_evidence_cannot_verify_a_subset_of_the_products() {
+    let tmp = project();
+    let root = tmp.path();
+    fs::create_dir(root.join("src/bin")).unwrap();
+    fs::write(root.join("src/bin/other.rs"), "fn main(){}").unwrap();
+    fs::write(root.join("SmartBuild.toml"), "bins=['worker','other']").unwrap();
+    cli(root, &[], true);
+    let path = root.join(".smart-build/receipt.json");
+    let original = fs::read(&path).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let other = format!("other{}", std::env::consts::EXE_SUFFIX);
+    let matches = |s: &str| Path::new(s).ends_with(&other);
+    saved["outputs"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|p, _| !matches(p));
+    saved["executables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| !matches(p.as_str().unwrap()));
+    fs::remove_file(root.join("target/release").join(&other)).unwrap();
+    fs::write(&path, saved.to_string()).unwrap();
+    assert_eq!(report(root, &["--check"], false)["reason"], "receipt");
+    cli(root, &["--verify"], false);
+    fs::write(&path, &original).unwrap();
+    assert_eq!(
+        report(root, &["--check"], false)["status"],
+        "artifact_mismatch"
+    );
+    cli(root, &[], true);
+    cli(root, &["--check"], true);
+}
+
+#[test]
+fn damaged_diagnostics_do_not_hide_other_targets_or_invalidate_a_good_receipt() {
+    let tmp = project();
+    let root = tmp.path();
+    cli(root, &[], true);
+    let state = root.join(".smart-build");
+    fs::rename(
+        state.join("receipt.last.json"),
+        state.join("dev-default.last.json"),
+    )
+    .unwrap();
+    fs::write(state.join("receipt.last.json"), "private_canary").unwrap();
+    let status = report(root, &["--check"], true);
+    assert_eq!(status["status"], "verified");
+    assert!(status["last_attempt"].is_null());
+    assert_eq!(status["history_issue"], "unreadable");
+    let text = cli(root, &["--feedback"], false);
+    assert!(!text.contains("private_canary"));
+    let rows: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let row = &rows["projects"][0];
+    assert_eq!(row["status"], "partial");
+    assert_eq!(row["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(row["unreadable_targets"], 1);
+    cli(root, &[], true);
+    cli(root, &["--feedback"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn state_readers_do_not_follow_receipt_or_log_symlinks() {
+    let tmp = project();
+    let root = tmp.path();
+    cli(root, &[], true);
+    for name in ["receipt.last.json", "receipt.json"] {
+        let file = root.join(".smart-build").join(name);
+        let saved = file.with_extension("backup");
+        fs::rename(&file, &saved).unwrap();
+        std::os::unix::fs::symlink(saved, file).unwrap();
+        if name == "receipt.last.json" {
+            let status = report(root, &["--check"], true);
+            assert_eq!(status["history_issue"], "unreadable");
+            assert!(status["last_attempt"].is_null());
+        }
+    }
+    assert_eq!(report(root, &["--check"], false)["reason"], "receipt");
+    cli(root, &["--verify"], false);
+    cli(root, &["--feedback"], false);
 }
 
 #[test]
@@ -617,10 +752,41 @@ fn interrupted_cargo_retains_the_receipt_and_records_the_cause() {
         std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
+    fs::remove_file(root.join(".smart-build/cargo.json")).unwrap();
+    fs::remove_file(root.join("target/release/worker.d")).unwrap();
+    fs::copy(
+        root.join("target/release/worker"),
+        root.join("target/release/another"),
+    )
+    .unwrap();
     for (name, action, reason) in [
         ("signal", "kill -TERM $$", "child_signal"),
         ("incomplete", "exit 0", "cargo_incomplete"),
         ("broken", "echo '{'", "cargo_stream"),
+        (
+            "late",
+            r#"echo '{"reason":"build-finished","success":true}'
+echo '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"worker"},"fresh":true,"executable":"target/release/worker"}'"#,
+            "cargo_stream",
+        ),
+        (
+            "missing-fresh",
+            r#"echo '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"worker"},"executable":"target/release/worker"}'
+echo '{"reason":"build-finished","success":true}'"#,
+            "cargo_stream",
+        ),
+        (
+            "missing-proof",
+            r#"printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"worker"},"fresh":true,"executable":"%s/target/release/worker"}\n' "$PWD"
+echo '{"reason":"build-finished","success":true}'"#,
+            "cargo_reuse",
+        ),
+        (
+            "wrong-product",
+            r#"printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"worker"},"fresh":false,"executable":"%s/target/release/another"}\n' "$PWD"
+echo '{"reason":"build-finished","success":true}'"#,
+            "cargo_stream",
+        ),
         ("exit", "exit 42", "child_exit"),
     ] {
         fs::write(&mock,format!("#!/bin/sh\nif [ \"$1\" != build ]; then echo cargo; exit 0; fi\necho '    Blocking waiting for file lock on private_canary' >&2\n{action}\n")).unwrap();
@@ -631,7 +797,7 @@ fn interrupted_cargo_retains_the_receipt_and_records_the_cause() {
             .args(["--events", name])
             .output()
             .unwrap();
-        assert!(!out.status.success());
+        assert!(!out.status.success(), "{name}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.contains(reason) && stderr.contains("private_canary"),
@@ -667,7 +833,7 @@ fn interrupted_cargo_retains_the_receipt_and_records_the_cause() {
             && !text.contains("smart build ")
     );
     let target = &feedback["projects"][0]["targets"][0];
-    assert_eq!(target["failed"], 4);
+    assert_eq!(target["failed"], 8);
     assert_eq!(
         target["attempts"][0]["outcome"],
         if cfg!(target_os = "macos") {
@@ -686,6 +852,26 @@ fn interrupted_cargo_retains_the_receipt_and_records_the_cause() {
             && text.contains("no_history")
             && !text.contains("private_canary")
     );
+}
+
+#[test]
+fn event_destination_cannot_overwrite_internal_state_or_pollute_an_app() {
+    let tmp = project();
+    let root = tmp.path();
+    let state = root.join(".smart-build");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(root.join("Demo.app")).unwrap();
+    for path in [".smart-build/cargo.json", "Demo.app/events.jsonl"] {
+        cli(root, &["--events", path], false);
+        assert!(!root.join(path).exists(), "{path}");
+    }
+    let recipe = root.join("SmartBuild.toml");
+    fs::write(&recipe, "invalid").unwrap();
+    cli(root, &["--events", ".smart-build/receipt.json"], false);
+    assert!(!state.join("receipt.json").exists());
+    fs::remove_file(recipe).unwrap();
+    cli(root, &["--events", ".smart-build/session.jsonl"], true);
+    cli(root, &["--check"], true);
 }
 
 #[test]
@@ -748,6 +934,172 @@ fn build_events_are_jsonl_and_cannot_overwrite_a_prior_log() {
     assert!(rows.next().unwrap()["remaining_ms"].as_u64().is_some());
     assert!(rows.find(|r| r["event"] == "cargo_built").unwrap()["remaining_ms"].is_null());
     assert!(rows.all(|r| r["remaining_ms"].is_null()));
+}
+
+#[test]
+fn explicit_inputs_keep_the_manifest_and_effective_target_location() {
+    let tmp = project();
+    let root = tmp.path();
+    fs::write(root.join("SmartBuild.toml"), "inputs=['src']").unwrap();
+    cli(root, &[], true);
+    let manifest = root.join("Cargo.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{original}\n[profile.release]\nopt-level=1\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        report(root, &["--check"], false)["input_changes"]["manifest"],
+        1
+    );
+    fs::write(&manifest, &original).unwrap();
+    fs::create_dir(root.join(".cargo")).unwrap();
+    let config = root.join(".cargo/config.toml");
+    fs::write(&config, "[env]\nDEMO_MESSAGE = 'private_canary'").unwrap();
+    let status = report(root, &["--check"], false);
+    assert_eq!(status["input_changes"]["configuration"], 1);
+    assert!(!status.to_string().contains("private_canary"));
+    fs::remove_file(config).unwrap();
+    let target_check = || {
+        Command::new(env!("CARGO_BIN_EXE_smart-build"))
+            .current_dir(root)
+            .env("CARGO_TARGET_DIR", "private_canary")
+            .args(["--check", "--json"])
+            .output()
+            .unwrap()
+    };
+    let changed = target_check();
+    assert_eq!(changed.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&changed.stdout).contains("private_canary"));
+    fs::write(
+        root.join("SmartBuild.toml"),
+        "inputs=['src']\ntarget_dir='target'",
+    )
+    .unwrap();
+    cli(root, &[], true);
+    assert!(target_check().status.success());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn installed_reuse_checks_embedded_files_even_when_target_is_gone() {
+    let tmp = project();
+    let root = tmp.path();
+    let manifest = root.join("Cargo.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        manifest,
+        format!("{original}\n[workspace.metadata.smart-build]\nreuse-after-clean=true\n"),
+    )
+    .unwrap();
+    fs::write(root.join("SmartBuild.toml"), "inputs=['Cargo.toml','Cargo.lock','src']\nbins=['worker']\n[app]\nname='Demo'\nidentifier='test.example.demo'").unwrap();
+    let file = root.join("message.txt");
+    fs::write(&file, "one").unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main(){println!("{}", include_str!("../message.txt"));}"#,
+    )
+    .unwrap();
+    cli(root, &[], true);
+    fs::remove_dir_all(root.join("target")).unwrap();
+    cli(root, &["--check", "--installed", "Demo.app"], true);
+    fs::write(&file, "two").unwrap();
+    let plan = report(root, &["--plan"], true);
+    assert_eq!(plan["status"], "inputs_changed");
+    assert_eq!(
+        plan["plan"]["decision"]["cargo_check"],
+        serde_json::json!(["worker"])
+    );
+    cli(root, &["--stage", "--from-installed"], false);
+    cli(root, &["--stage", "--from-installed=rust"], false);
+    assert!(!root.join("target").exists());
+    cli(root, &[], true);
+    cli(root, &["--check", "--installed", "Demo.app"], true);
+    assert_eq!(
+        Command::new(root.join("Demo.app/Contents/MacOS/Demo"))
+            .output()
+            .unwrap()
+            .stdout,
+        b"two\n"
+    );
+}
+
+#[test]
+fn legacy_receipt_expands_to_the_cargo_dependency_set_on_normal_build() {
+    let tmp = project();
+    let root = tmp.path();
+    let asset = "title\u{2003}v1.txt";
+    fs::write(root.join(asset), "one").unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        format!(r#"fn main(){{println!("{{}}", include_str!("../{asset}"));}}"#),
+    )
+    .unwrap();
+    cli(root, &[], true);
+    let state = root.join(".smart-build");
+    let receipt = state.join("receipt.json");
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("evidence");
+    fs::write(&receipt, old.to_string()).unwrap();
+    assert_eq!(report(root, &["--check"], false)["reason"], "receipt");
+    old.as_object_mut().unwrap().remove("schema");
+    for key in ["inputs", "consumers"] {
+        assert!(old[key].as_object_mut().unwrap().remove(asset).is_some());
+    }
+    fs::write(&receipt, old.to_string()).unwrap();
+    fs::remove_file(state.join("cargo.json")).unwrap();
+    cli(root, &["--verify"], true);
+    assert_eq!(
+        report(root, &["--check"], false)["status"],
+        "inputs_changed"
+    );
+    cli(root, &[], true);
+    cli(root, &["--check"], true);
+    fs::write(root.join(asset), "two").unwrap();
+    assert_eq!(
+        report(root, &["--check"], false)["status"],
+        "inputs_changed"
+    );
+}
+
+#[test]
+fn cargo_observed_files_survive_cache_cleanup_and_stop_tracking_after_removal() {
+    let tmp = project();
+    let root = tmp.path();
+    let file = root.join("extra data/message.txt");
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    fs::write(&file, "one").unwrap();
+    let main = root.join("src/main.rs");
+    fs::write(
+        &main,
+        r#"fn main(){println!("{}",include_str!("../extra data/message.txt"));}"#,
+    )
+    .unwrap();
+    cli(root, &[], true);
+    fs::write(root.join("extra data/notes.md"), "ignored").unwrap();
+    cli(root, &["--check"], true);
+    fs::write(&file, "two").unwrap();
+    let worker = format!("worker{}", std::env::consts::EXE_SUFFIX);
+    let plan = report(root, &["--plan"], true);
+    assert_eq!(plan["status"], "inputs_changed");
+    assert_eq!(plan["changed_dependencies_by_product"][&worker], 1);
+    cli(root, &["--verify"], true);
+    cli(root, &["--check"], false);
+    cli(root, &[], true);
+    let exe = root.join("target/release").join(&worker);
+    assert_eq!(Command::new(&exe).output().unwrap().stdout, b"two\n");
+    fs::remove_file(exe.with_extension("d")).unwrap();
+    fs::remove_file(&file).unwrap();
+    assert_eq!(
+        report(root, &["--check"], false)["status"],
+        "inputs_changed"
+    );
+    fs::write(&file, "two").unwrap();
+    fs::write(&main, "fn main(){}").unwrap();
+    cli(root, &[], true);
+    fs::write(&file, "three").unwrap();
+    cli(root, &["--check"], true);
 }
 
 #[test]
@@ -1269,6 +1621,9 @@ fn running_rust_app_defers_refresh_and_keeps_its_receipt() {
     .unwrap();
     let out = cli(root, &[], false);
     assert!(out.contains("deployment deferred"), "{out}");
+    let status = report(root, &["--status"], true);
+    assert_eq!(status["last_attempt"]["reason"], "app_coordination");
+    assert!(cli(root, &["--status"], true).contains("Check app activity"));
     let ticket: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join(".smart-build/retry-Running.json")).unwrap())
             .unwrap();

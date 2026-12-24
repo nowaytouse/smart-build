@@ -77,12 +77,9 @@ pub(super) fn restore(
     target: &Path,
     context: &str,
 ) -> Result<Option<(SystemTime, Hashes)>> {
-    let file = path(a);
-    if !file.try_exists()? {
+    let Some(proof): Option<Ticket> = read_state(&path(a))? else {
         return Ok(None);
-    }
-    ensure!(file.symlink_metadata()?.is_file(), "invalid retry record");
-    let proof: Ticket = serde_json::from_slice(&fs::read(file)?)?;
+    };
     ensure!(
         proof.checked.elapsed()? < Duration::from_secs(3600),
         "candidate proof expired"
@@ -109,6 +106,6 @@ pub(super) fn retire(a: &Bundle) {
     if let Err(err) = fs::remove_file(path(a))
         && err.kind() != std::io::ErrorKind::NotFound
     {
-        eprintln!("Warning: could not retire candidate proof: {err}");
+        diagnostic!("Warning: could not retire candidate proof: {err}");
     }
 }

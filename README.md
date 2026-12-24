@@ -62,11 +62,11 @@ Cargo.lock first. Cargo controls compilation and dependency freshness.
 | `smart-build --debug` | Build Cargo binaries with the dev profile. Each profile and target has a separate receipt. |
 | `smart-build --plan` | Show expected work, affected components, and output drift without compiling or deploying. |
 | `smart-build --versions` | Show the running CLI, the first match on the absolute PATH entries and Cargo records for other installations. |
-| `smart-build --status` | Compare the current files with the successful receipt and show the latest attempt, phase times and reuse counts. |
+| `smart-build --status` | See what is current, what to do next, and how the last attempt ended. Add `--json` for full timings and history. |
 | `smart-build --check --installed <path>` | Check a specific copy of a managed app, such as the one in Applications. Also works with `--status` or `--verify`. |
 | `smart-build` | Build, then write a local receipt only after success. |
 | `smart-build --verify` | Check recorded binaries or the managed app on disk. No claim about source freshness or a running process. |
-| `smart-build --check` | Check declared inputs and delivery. Missing packaging products are reported separately for managed apps. |
+| `smart-build --check` | Check tracked inputs and delivery. Missing packaging products are reported separately for managed apps. |
 | `smart-build --events <new.jsonl>` | Write phase, component, heartbeat and completion events to a new file relative to the caller. |
 | `smart-build --feedback [PROJECT ...]` | Read local build history across targets and print a redacted JSON report. Defaults to the current project. |
 | `smart-build -j 3` | Limit Cargo, SwiftPM and swiftc workers for this build, overriding the recipe's job count. |
@@ -103,11 +103,11 @@ Removing Cargo's target directory does not invalidate a signed, matching app.
 For a managed app, `artifacts` reports the number of verified and missing
 packaging files and each problem by component. The original target directory
 is never recreated by inspection. A changed or unreadable intermediate fails a
-project-wide check. An explicit `--check --installed` checks only the declared
+project-wide check. An explicit `--check --installed` checks only the tracked
 inputs and that exact app, reporting intermediate problems separately.
 Cargo-only and SwiftPM builds still require their recorded final products.
 
-For a private repack, `--stage --from-installed` requires the same declared
+For a private repack, `--stage --from-installed` requires the same tracked
 inputs, including any configured Git revision and signing identity. Smart Build
 checks the installation against its receipt, matches copied components before
 signing, runs the configured self-test and checks the installation again.
@@ -115,7 +115,13 @@ If the evidence is missing or has changed, it stops. Use a normal build to
 compile changed sources. The staged copy cannot replace an installation or
 populate Cargo's cache.
 
-With a receipt from 0.8 or newer, `--stage --from-installed=rust` accepts
+After upgrading from a version before 0.12, run one normal build before
+reusing installed Rust components. Old receipts still support output
+verification. A new receipt binds the tracked inputs, outputs, executable
+list and component dependencies together to detect accidental changes.
+This local consistency check cannot authenticate a project or a publisher.
+
+`--stage --from-installed=rust` accepts
 isolated edits to Swift sources, resources and existing Rust files under a
 crate's `src`. Declare all build inputs explicitly, including Cargo.toml,
 Cargo.lock, build scripts and environment inputs. Smart Build checks Cargo's
@@ -169,6 +175,13 @@ local paths. Use `--check` as a gate. It exits successfully only for
 returns `build_active` and a failed inspection returns `blocked`. Both exit
 unsuccessfully. Readers take a shared lock when the project has a build lock.
 
+Human plans show up to eight changed inputs. Use `--plan --json` for the
+complete list in `plan.impact`. The inspection report includes `next_step` and can identify
+the affected component in `artifact_issue`. An unreadable attempt log sets
+`history_issue` without erasing the result of an independent output check.
+`receipt_schema` is 0 for a legacy receipt, 1 for a bound inventory and
+null when no receipt exists.
+
 Check `inputs_match`, `artifacts_verified` and `bundle_verified` independently.
 A null field means the evidence is unavailable or inapplicable. The latest
 build attempt is kept separately in one local `*.last.json` per receipt.
@@ -192,7 +205,10 @@ remains the authority for verification. A missing finish after a process or
 machine stops leaves the last checkpoint, with no claim about who stopped it.
 If a command fails before an attempt starts, an explicit `--events` file
 records the preflight category when it can be created. Read-only inspections
-do not create history.
+do not create history. Closing a progress reader early does not abort a build.
+Use the exit status and final event to check whether it succeeded.
+Keep event logs outside app bundles. Inside `.smart-build`, use a new
+`.jsonl` file directly in that directory to avoid collisions with build state.
 
 `--feedback` reads all target histories directly, even when the usual build
 uses a different `--target` or profile. It numbers projects in argument order
@@ -200,10 +216,10 @@ and reports recent attempts newest first, stage timings, failed and unfinished
 counts, worker limits, and successful timing groups. Older versions retained
 fewer details. `receipt_only` means receipt files exist without attempt logs.
 The reader counts those files without validating their contents. A missing
-history says nothing about builds elsewhere. Busy
-or unreadable projects produce a nonzero exit while other results remain
-available. No projects are discovered in the background, no recipes are
-executed and nothing is uploaded.
+history says nothing about builds elsewhere. A damaged log leaves the other
+targets visible and increments `unreadable_targets`. Partial results and busy
+or unreadable projects produce a nonzero exit. The command never discovers
+projects in the background, executes recipes or uploads data.
 
 The feedback view omits paths, target names, command lines, Git identifiers,
 timestamps, environment values and raw compiler messages. Review it before
@@ -225,8 +241,8 @@ packager can still have an older app installed.
 
 ## Understand a rebuild
 
-`--status` separates current Git changes from the saved build origin. The
-receipt records the builder version and revision, declared input digest,
+`--status --json` separates current Git changes from the saved build origin. The
+receipt records the builder version and revision, tracked input digest,
 available Cargo and rustc versions, and Git state including a changed Cargo.lock.
 Older receipts have no recorded origin. Worktree counts cover changed inputs
 and unrelated tracked changes. A matching Git revision alone cannot establish
@@ -236,6 +252,8 @@ the rebuild decision with Cargo. The plan distinguishes changes to build
 scripts, manifests, dependency locks and compiler flags. Set values of
 `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `RUSTC`,
 `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` contribute hashes to Rust inputs.
+Smart Build also tracks `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET` unless
+overridden by `target_dir` or `--target`, respectively.
 Declare project-specific settings in `env_inputs`. A change in the reported
 Cargo or rustc version is advisory. It does not invalidate an installed app.
 
@@ -247,7 +265,7 @@ never implies a lock wait. For automation, use
 event precedes independent verification. Check the final event and exit code.
 The local attempt record also keeps the most recent 30 successful build
 timings and component counts, excluding staging and unchanged apps.
-`--status` groups samples by actual work. Only earlier builds of the same
+`--status --json` groups samples by actual work. Only earlier builds of the same
 type contribute to the latest delta. With no comparable sample the delta
 is absent. Phase medians use that type and exclude missing timings. JSON
 retains the aggregate median and adds `history.groups` and `latest_kind`. The last
@@ -295,10 +313,20 @@ never substitutes for the exit status.
 
 Smart Build stops on a changed cached binary or a conflict between the
 previous dependency fingerprint and current inputs. The latter can happen
-when you restore a source file with the old modification time. Each fingerprint
-covers the declared inputs listed in that target's Cargo `.d` file. This check
-requires a baseline and dependency data. A separate Cargo invocation can also
-replace the executable.
+when you restore a source file with the old modification time. A separate
+Cargo invocation can also replace the executable.
+
+Explicit `inputs` still track the root Cargo.toml, Cargo.lock, build.rs,
+project Cargo configuration and Rust toolchain files.
+After a build, Smart Build also remembers individual project files from
+each product's Cargo `.d` list, such as a template read by `include_str!`.
+Checks keep tracking those files after the target directory is cleared.
+Removing the last reference and rebuilding retires that dependency.
+Automatic discovery skips directories, generated target files, Git state
+and files outside the project. It needs a baseline and cannot prove what
+an earlier compiler read. Declare extra build script inputs and resources
+in `inputs` and relevant environment settings in `env_inputs`. Use explicit
+inputs for unusual paths that Cargo cannot represent unambiguously.
 
 Executable verification is saved before starting a separate cdylib build.
 If that step fails, fix the library and rerun the same command. Cargo checks
@@ -344,8 +372,9 @@ The default input roots, when present, are `Cargo.toml`, `Cargo.lock`, `src`,
 `crates`, `build.rs`, `.cargo` and `rust-toolchain.toml`. For Cargo builds,
 `cargo metadata --no-deps --frozen` also discovers workspace manifests,
 member source directories and build target paths. Run from the workspace
-root or set top-level `inputs` to replace discovery. Swift sources and resources
-are always added. Keep generated files and symlinks outside the input set.
+root or set top-level `inputs` to replace workspace discovery. The root Cargo
+manifest and lockfile, observed Cargo dependencies, Swift sources and resources
+remain tracked. Keep build outputs and symlinks outside the input set.
 Each Swift executable has an independent fingerprint of the ordered sources,
 compiler arguments, architecture, SDK, toolchain and declared environment inputs.
 Changing a resource or signing identity refreshes the package without recompiling

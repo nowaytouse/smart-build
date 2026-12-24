@@ -21,14 +21,17 @@ impl Checkpoint {
 
     pub fn restore(&self, stamp: &str, target: &Path) -> Result<bool> {
         let proof = self.proof();
-        if !proof.try_exists()? || !self.0.try_exists()? {
+        if !self.0.try_exists()? {
             return Ok(false);
         }
         ensure!(
-            proof.symlink_metadata()?.is_file() && self.0.symlink_metadata()?.is_file(),
+            self.0.symlink_metadata()?.is_file(),
             "invalid Swift checkpoint"
         );
-        let Ok(saved) = serde_json::from_slice::<Proof>(&fs::read(&proof)?) else {
+        let Some(file) = state_file(&proof)? else {
+            return Ok(false);
+        };
+        let Ok(saved) = serde_json::from_reader::<_, Proof>(BufReader::new(file)) else {
             return Ok(false);
         };
         if stamp != saved.input || hash_file(&self.0)? != saved.output {
@@ -65,7 +68,7 @@ impl Checkpoint {
             if let Err(e) = fs::remove_file(path)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
-                eprintln!("Warning: could not retire Swift checkpoint: {e}");
+                diagnostic!("Warning: could not retire Swift checkpoint: {e}");
             }
         }
     }

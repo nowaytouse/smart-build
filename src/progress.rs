@@ -86,6 +86,30 @@ pub fn cargo_diagnostics(input: impl std::io::Read, events: &Events) -> std::io:
 }
 
 fn create_log(path: &Path) -> Result<fs::File> {
+    // Preflight failures use this same writer, sometimes before a receipt exists.
+    let parent = path
+        .parent()
+        .context("missing event log directory")?
+        .canonicalize()?;
+    for dir in parent.ancestors() {
+        ensure!(
+            !dir.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app")),
+            "choose an event log outside the app bundle"
+        );
+        if dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(STATE))
+        {
+            ensure!(
+                dir == parent
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl")),
+                "use a new .jsonl file in {STATE} or log outside the build state directory"
+            );
+        }
+    }
     let mut create = fs::OpenOptions::new();
     #[cfg(unix)]
     {
@@ -95,7 +119,7 @@ fn create_log(path: &Path) -> Result<fs::File> {
     create
         .write(true)
         .create_new(true)
-        .open(path)
+        .open(parent.join(path.file_name().context("missing event log name")?))
         .context("create a new events file")
 }
 
@@ -117,7 +141,7 @@ pub fn monitor(
         scope.spawn(move || {
             let start = Instant::now();
             if let Some(expected) = estimate {
-                eprintln!("[smart-build] {expected}");
+                diagnostic!("[smart-build] {expected}");
             }
             let mut last = start;
             let mut phase = "build".to_owned();
@@ -162,7 +186,7 @@ pub fn monitor(
                         });
                         let observed = activity.as_deref().map(|s|format!(" Last Cargo status: {s}.")).unwrap_or_default();
                         let completed = product.as_deref().map(|s|format!(" Last Cargo artifact: {s}.")).unwrap_or_default();
-                        eprintln!("[smart-build] {phase}, {}s elapsed, {}s since last event.{observed}{completed}{eta}",
+                        diagnostic!("[smart-build] {phase}, {}s elapsed, {}s since last event.{observed}{completed}{eta}",
                             start.elapsed().as_secs(), last.elapsed().as_secs());
                         ("heartbeat", None)
                     }
@@ -173,7 +197,7 @@ pub fn monitor(
                         || (expected.built == 0 && (event == "cargo_built" || phase == "swift")))
                 {
                     estimate = None;
-                    eprintln!("[smart-build] Build path changed, withdrawing time estimate.");
+                    diagnostic!("[smart-build] Build path changed, withdrawing time estimate.");
                 }
                 if let Some(out) = &mut file {
                     let elapsed = start.elapsed().as_millis() as u64;
@@ -186,7 +210,7 @@ pub fn monitor(
                         "detail":detail,"elapsed_ms":elapsed,"quiet_ms":last.elapsed().as_millis(),
                         "remaining_ms":remaining,"estimate":estimate.filter(|e| elapsed<e.max_ms && event!="finish")});
                     if let Err(error) = writeln!(out, "{row}") {
-                        eprintln!("Warning: event log stopped: {error}");
+                        diagnostic!("Warning: event log stopped: {error}");
                         file = None;
                     }
                 }

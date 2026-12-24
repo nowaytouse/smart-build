@@ -246,7 +246,7 @@ fn test(a: &Bundle, staged: &Path, host: &Path, attempt: &mut Attempt) -> Result
     if detail.try_exists().unwrap_or(true) {
         match test_detail(&detail) {
             Ok(values) => timings.extend(values.into_iter().map(|(k, v)| (format!("host.{k}"), v))),
-            Err(_) => eprintln!("Warning: invalid self-test timings ignored"),
+            Err(_) => diagnostic!("Warning: invalid self-test timings ignored"),
         }
     }
     for (i, h) in a
@@ -300,7 +300,7 @@ fn run_test(
     for key in &a.macos.test_state_env {
         cmd.env(key, state);
     }
-    println!("Running {name} self-test");
+    buildln!("Running {name} self-test");
     let spawn = std::time::Instant::now();
     let mut child = cmd.spawn()?;
     timings.insert(format!("{name}.spawn"), spawn.elapsed().as_millis() as u64);
@@ -468,10 +468,14 @@ pub fn deploy(
                 })
         })
     {
-        verify_at(a, old.context("missing prior receipt")?, &dest)?;
+        let prior = old.context("missing prior receipt")?;
+        verify_at(a, prior, &dest)?;
         current()?;
+        if prior.evidence.is_none() {
+            save(recorded_files(&dest, prior))?;
+        }
         attempt.data.outcome = "unchanged".into();
-        println!("App unchanged: {}", dest.display());
+        buildln!("App unchanged: {}", dest.display());
         return Ok(());
     }
     let mut staging = tempfile::Builder::new()
@@ -487,13 +491,13 @@ pub fn deploy(
     } else {
         retry::context(origin, &previous, outputs)
             .map_err(|error| {
-                eprintln!("Publication retry unavailable: {error:#}");
+                diagnostic!("Publication retry unavailable: {error:#}");
             })
             .ok()
     };
     let resumed = match context.as_deref() {
         Some(key) => retry::restore(a, &staged, key).unwrap_or_else(|error| {
-            eprintln!("Candidate cannot be reused ({error:#}). Building a new one.");
+            diagnostic!("Candidate cannot be reused ({error:#}). Building a new one.");
             None
         }),
         None => None,
@@ -536,7 +540,7 @@ pub fn deploy(
                     .data
                     .swift_products
                     .insert(key.clone(), "installed".into());
-                println!("cached: Swift {name}");
+                buildln!("cached: Swift {name}");
                 attempt.data.reused += 1;
             } else if !opts.force && checkpoint.restore(&fingerprint, target)? {
                 let _ = attempt
@@ -546,7 +550,7 @@ pub fn deploy(
                     .data
                     .swift_products
                     .insert(key.clone(), "checkpoint".into());
-                println!("resumed: Swift {name}");
+                buildln!("resumed: Swift {name}");
                 attempt.data.reused += 1;
             } else {
                 attempt.phase("swift");
@@ -577,7 +581,7 @@ pub fn deploy(
             relocated(&staged, &dest)? == verified.1,
             "candidate changed during recovery"
         );
-        println!("Resuming verified candidate for {}", a.name);
+        buildln!("Resuming verified candidate for {}", a.name);
         verified
     } else {
         attempt.phase("packaging");
@@ -593,7 +597,7 @@ pub fn deploy(
     if opts.stage {
         staged::mark(&staged, &expected)?;
         attempt.data.outcome = "staged".into();
-        println!(
+        buildln!(
             "Verified candidate (not deployed): {}",
             staging.keep().join(dest).display()
         );
@@ -604,10 +608,13 @@ pub fn deploy(
         staging.disable_cleanup(true);
     }
     attempt.phase("coordination");
-    let _locks = a.coordination.acquire()?;
+    let _locks = a
+        .coordination
+        .acquire()
+        .context(Blocked("app_coordination"))?;
     if let Some(prior) = &previous {
         attempt.phase("waiting_for_app");
-        guard::idle(&dest, a)?;
+        guard::idle(&dest, a).context(Blocked("app_coordination"))?;
         ensure!(
             snapshot([dest.clone()])? == *prior,
             "destination changed during build"
@@ -645,7 +652,7 @@ pub fn deploy(
     }
     staging.disable_cleanup(false);
     if opts.adopt {
-        println!(
+        buildln!(
             "Previous app retained: {}",
             staging.keep().join(&dest).display()
         );
@@ -658,6 +665,6 @@ pub fn deploy(
     for helper in &a.macos.helpers {
         checkpoint::Checkpoint::new(&a.name, &helper.key()).retire();
     }
-    println!("Deployed and verified: {}", dest.display());
+    buildln!("Deployed and verified: {}", dest.display());
     Ok(())
 }

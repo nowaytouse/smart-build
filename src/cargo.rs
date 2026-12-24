@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 
 // Resolve target roots without executing build scripts or writing a lockfile.
 pub fn metadata() -> Result<serde_json::Value> {
@@ -66,6 +67,10 @@ impl Products {
     }
 }
 
+pub fn matches_binary(path: &Path, name: &str) -> bool {
+    path.is_absolute() && (path.ends_with(name) || path.ends_with(format!("{name}.exe")))
+}
+
 fn collect(
     cmd: &mut Command,
     cfg: &Recipe,
@@ -126,15 +131,18 @@ fn collect(
             if msg["reason"] != "compiler-artifact" {
                 continue;
             }
+            ensure!(
+                finished.is_none(),
+                "Cargo artifact arrived after completion"
+            );
+            let fresh = msg["fresh"]
+                .as_bool()
+                .context("missing Cargo freshness evidence")?;
             let target = &msg["target"];
             let kind = &target["kind"][0];
             let name = target["name"].as_str().context("missing target name")?;
-            if msg["fresh"] != true || kind == "bin" || kind == "cdylib" {
-                let event = if msg["fresh"] == true {
-                    "cargo_fresh"
-                } else {
-                    "cargo_built"
-                };
+            if !fresh || kind == "bin" || kind == "cdylib" {
+                let event = if fresh { "cargo_fresh" } else { "cargo_built" };
                 let _ = attempt
                     .events
                     .send(progress::Event::Note(event, name.to_owned()));
@@ -153,7 +161,9 @@ fn collect(
                     });
                 let path = libs.next().context("missing dynamic library")?;
                 ensure!(
-                    libs.next().is_none() && products.library.replace(path.clone()).is_none(),
+                    path.is_absolute()
+                        && libs.next().is_none()
+                        && products.library.replace(path.clone()).is_none(),
                     "ambiguous cdylib, expected one dynamic library"
                 );
                 path
@@ -163,6 +173,10 @@ fn collect(
             {
                 component(name)?;
                 let path = PathBuf::from(msg["executable"].as_str().context("missing executable")?);
+                ensure!(
+                    matches_binary(&path, name),
+                    "unexpected Cargo executable for {name}"
+                );
                 check_executable(&path)?;
                 ensure!(
                     products
@@ -175,11 +189,11 @@ fn collect(
             } else {
                 continue;
             };
-            if msg["fresh"] == true {
-                println!("cached: {name}");
+            if fresh {
+                buildln!("cached: {name}");
                 cached.push(path);
             } else {
-                println!("built: {name}");
+                buildln!("built: {name}");
             }
         }
         Ok(())
@@ -187,7 +201,7 @@ fn collect(
     let status = child.wait()?;
     match diagnostics.join() {
         Ok(Ok(blocked)) => attempt.data.cargo_lock_observed |= blocked,
-        _ => eprintln!("Warning: could not forward all Cargo diagnostics"),
+        _ => diagnostic!("Warning: could not forward all Cargo diagnostics"),
     }
     attempt.data.cargo_finished = finished;
     let exit = attempt.child_status(status, "Cargo");
@@ -210,7 +224,7 @@ fn collect(
 }
 
 // Cargo may reuse an output after a source restore preserves the old mtime.
-// Only compare declared inputs Cargo actually lists for this particular target.
+// Compare the inputs Cargo actually lists for each target.
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum Evidence {
@@ -221,48 +235,185 @@ enum Evidence {
     },
 }
 
-fn dependency_hash(
-    path: &Path,
-    inputs: &Hashes,
-    consumers: Option<&mut Consumers>,
-) -> Result<Option<String>> {
-    let dep = path.with_extension("d");
-    match dep.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-        Ok(m) => ensure!(m.is_file(), "invalid Cargo dependency file"),
-    }
-    let raw = fs::read_to_string(&dep)?;
-    let (_, deps) = raw
+// Keep only project-local files. Directory entries in dep-info are build-script
+// watches, not permission to recursively add a second project tree.
+fn dependency_paths(path: &Path, inputs: &Hashes) -> Result<Option<Vec<PathBuf>>> {
+    let Some(file) = state_file(&path.with_extension("d"))? else {
+        return Ok(None);
+    };
+    let line = BufReader::new(file)
         .lines()
         .next()
-        .and_then(|line| line.split_once(": "))
+        .context("empty Cargo dependency list")??;
+    let (_, deps) = line
+        .split_once(": ")
         .context("invalid Cargo dependency list")?;
     let root = std::env::current_dir()?;
-    let mut relevant = BTreeMap::new();
+    let product_dir = path.parent().context("missing Cargo product directory")?;
+    let mut keys = BTreeSet::new();
+    ensure!(!deps.contains('\0'), "invalid Cargo dependency path");
     for escaped in deps.replace("\\ ", "\0").split(' ') {
         let file = PathBuf::from(escaped.replace('\0', " "));
-        let key = file.strip_prefix(&root).unwrap_or(&file);
-        if let Some(hash) = inputs.get(key) {
-            relevant.insert(key.to_owned(), hash);
+        let local = file.strip_prefix(&root).unwrap_or(&file);
+        if local.is_absolute() || local.as_os_str().is_empty() {
+            continue;
+        }
+        let mut key = PathBuf::new();
+        for part in local.components() {
+            match part {
+                Component::Normal(name) => key.push(name),
+                Component::CurDir => (),
+                Component::ParentDir if key.pop() => (),
+                _ => {
+                    key.clear();
+                    break;
+                }
+            }
+        }
+        if !key.as_os_str().is_empty()
+            && !key.starts_with(STATE)
+            && !key.starts_with(".git")
+            && !key.starts_with("target")
+            && !root.join(&key).starts_with(product_dir)
+        {
+            keys.insert(key);
         }
     }
-    if let Some(map) = consumers {
-        let component = path
-            .file_name()
-            .context("missing product name")?
-            .to_string_lossy();
-        for key in relevant.keys() {
-            map.entry(key.clone())
-                .or_default()
-                .push(component.to_string());
+    // Cargo can split a rustc filename on tabs or Unicode whitespace. Check
+    // the immediate parent only when the reported file is missing.
+    let mut partial = BTreeMap::<&Path, BTreeSet<&str>>::new();
+    for key in &keys {
+        if !inputs.contains_key(key)
+            && !key.try_exists()?
+            && let Some(name) = key.file_name().and_then(|n| n.to_str())
+            && let Some(parent) = key.parent()
+            && (parent.as_os_str().is_empty() || parent.is_dir())
+        {
+            input_path(key)?;
+            partial.entry(parent).or_default().insert(name);
         }
     }
-    Ok(Some(
-        blake3::hash(&serde_json::to_vec(&relevant)?)
-            .to_hex()
-            .to_string(),
-    ))
+    let mut found = Vec::new();
+    for (parent, prefixes) in partial {
+        for entry in fs::read_dir(root.join(parent))? {
+            let name = entry?.file_name();
+            let Some(file) = name.to_str() else { continue };
+            let mut parts = file
+                .split(|c: char| c != ' ' && c.is_whitespace())
+                .filter(|p| !p.is_empty());
+            if let Some(prefix) = parts.next()
+                && prefix != file
+                && prefixes.contains(prefix)
+                && parts.all(|part| keys.contains(Path::new(part)))
+            {
+                found.push(parent.join(name));
+            }
+        }
+    }
+    keys.extend(found);
+    Ok(Some(keys.into_iter().collect()))
+}
+
+pub fn include_files<'a>(
+    inputs: &mut Hashes,
+    keys: impl Iterator<Item = &'a PathBuf>,
+    started: Option<std::time::SystemTime>,
+) -> Result<Vec<PathBuf>> {
+    let mut added = Vec::new();
+    for key in keys {
+        if inputs.contains_key(key) {
+            continue;
+        }
+        relative(key)?;
+        let meta = match key.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        input_path(key)?;
+        if let Some(start) = started {
+            ensure!(
+                meta.modified()? <= start,
+                "new dependency changed during build: {}",
+                key.display()
+            );
+        }
+        inputs.insert(key.clone(), hash_file(key)?);
+        added.push(key.clone());
+    }
+    Ok(added)
+}
+
+pub fn previous_inputs(inputs: &mut Hashes, old: Option<&Receipt>) -> Result<Vec<PathBuf>> {
+    let Some(old) = old else {
+        return Ok(Vec::new());
+    };
+    let mut added = include_files(inputs, old.consumers.keys(), None)?;
+    // An older receipt may not have recorded embedded files outside inputs.
+    if old.evidence.is_none() {
+        for path in old.outputs.keys().filter(|p| p.is_absolute()) {
+            if let Some(keys) = dependency_paths(path, inputs)? {
+                added.extend(include_files(inputs, keys.iter(), None)?);
+            }
+        }
+    }
+    Ok(added)
+}
+
+fn dependency_hash<'a>(keys: impl Iterator<Item = &'a PathBuf>, inputs: &Hashes) -> Result<String> {
+    let relevant: BTreeMap<_, _> = keys.filter_map(|k| Some((k, inputs.get(k)?))).collect();
+    Ok(blake3::hash(&serde_json::to_vec(&relevant)?).to_string())
+}
+
+// Upgrade only an unchanged Cargo hit with the entire previous dependency set intact.
+fn expanded_coverage(
+    path: &Path,
+    old: &Receipt,
+    keys: &[PathBuf],
+    inputs: &Hashes,
+    expected: &str,
+) -> Result<bool> {
+    let prior = || keys.iter().filter(|k| old.inputs.contains_key(*k));
+    if prior().next().is_none()
+        || dependency_hash(prior(), &old.inputs)? != expected
+        || dependency_hash(prior(), inputs)? != expected
+    {
+        return Ok(false);
+    }
+    let built = path.metadata()?;
+    let mut expanded = false;
+    for key in keys
+        .iter()
+        .filter(|p| !old.inputs.contains_key(*p) && inputs.contains_key(*p))
+    {
+        let meta = key.symlink_metadata()?;
+        if meta.modified()? > built.modified()? {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.ctime(), meta.ctime_nsec()) > (built.mtime(), built.mtime_nsec()) {
+                return Ok(false);
+            }
+        }
+        expanded = true;
+    }
+    Ok(expanded)
+}
+
+fn recorded_dependencies(old: &Receipt, name: &str) -> Result<Option<String>> {
+    let mut keys = old
+        .consumers
+        .iter()
+        .filter(|(_, list)| list.iter().any(|n| n == name))
+        .map(|(key, _)| key)
+        .peekable();
+    if keys.peek().is_none() {
+        return Ok(None);
+    }
+    dependency_hash(keys, &old.inputs).map(Some)
 }
 
 // Check that the receipt's consumer map still covers every retained Cargo fingerprint.
@@ -271,9 +422,8 @@ pub fn confirm_installed<'a>(
     old: &Receipt,
     paths: impl Iterator<Item = &'a PathBuf>,
 ) -> Result<()> {
-    let known: BTreeMap<PathBuf, Evidence> = serde_json::from_slice(
-        &fs::read(Path::new(STATE).join("cargo.json")).context("missing Cargo fingerprints")?,
-    )?;
+    let known: BTreeMap<PathBuf, Evidence> =
+        read_state(&Path::new(STATE).join("cargo.json"))?.context("missing Cargo fingerprints")?;
     for path in paths {
         let name = path
             .file_name()
@@ -286,19 +436,9 @@ pub fn confirm_installed<'a>(
         else {
             anyhow::bail!("missing Cargo fingerprint for {name}");
         };
-        let deps: BTreeMap<_, _> = old
-            .inputs
-            .iter()
-            .filter(|(p, _)| {
-                old.consumers
-                    .get(*p)
-                    .is_some_and(|list| list.iter().any(|n| n == &name))
-            })
-            .collect();
         ensure!(
-            !deps.is_empty()
-                && old.outputs.get(path) == Some(hash)
-                && blake3::hash(&serde_json::to_vec(&deps)?).to_hex().as_str() == digest,
+            old.outputs.get(path) == Some(hash)
+                && recorded_dependencies(old, &name)?.as_ref() == Some(digest),
             "inconsistent dependency evidence for {name}"
         );
     }
@@ -308,18 +448,35 @@ pub fn confirm_installed<'a>(
 fn check_reuse(
     cache: &Path,
     old: Option<&Receipt>,
-    inputs: &Hashes,
+    inputs: &mut Hashes,
     outputs: &Hashes,
     cached: &[PathBuf],
     consumers: &mut Consumers,
+    started: std::time::SystemTime,
 ) -> Result<BTreeMap<PathBuf, Evidence>> {
-    let mut known: BTreeMap<PathBuf, Evidence> = if cache.try_exists()? {
-        serde_json::from_slice(&fs::read(cache)?)?
-    } else {
-        BTreeMap::new()
-    };
+    let mut known: BTreeMap<PathBuf, Evidence> = read_state(cache)?.unwrap_or_default();
     for (path, hash) in outputs.iter() {
-        let dependencies = dependency_hash(path, inputs, Some(consumers))?;
+        let paths = dependency_paths(path, inputs)?;
+        let name = path
+            .file_name()
+            .context("missing product name")?
+            .to_string_lossy();
+        if let Some(keys) = &paths {
+            include_files(inputs, keys.iter(), Some(started))?;
+            for key in keys.iter().filter(|p| inputs.contains_key(*p)) {
+                consumers
+                    .entry(key.clone())
+                    .or_default()
+                    .push(name.to_string());
+            }
+        }
+        let fingerprint = |snapshot: &Hashes| {
+            paths
+                .as_ref()
+                .map(|keys| dependency_hash(keys.iter(), snapshot))
+                .transpose()
+        };
+        let dependencies = fingerprint(inputs)?;
         if cached.contains(path) {
             let (prior, proof) = match known.get(path) {
                 Some(Evidence::Product { hash, dependencies }) => {
@@ -333,19 +490,34 @@ fn check_reuse(
                 "Cargo reused a changed artifact: {}. Another build may have replaced it. Rebuild the affected package before deploying.",
                 path.display()
             );
-            let expected = match proof {
-                None if prior.is_some()
-                    && old.is_some_and(|r| r.outputs.get(path) == Some(hash)) =>
-                {
-                    dependency_hash(path, &old.context("missing prior receipt")?.inputs, None)?
+            let expected = match (proof, old) {
+                (None, Some(r)) if r.outputs.get(path) == Some(hash) => {
+                    // Missing cache files must not shrink the last verified dependency set.
+                    match recorded_dependencies(r, &name)? {
+                        Some(digest) => Some(digest),
+                        None => fingerprint(&r.inputs)?,
+                    }
                 }
-                other => other,
+                (other, _) => other,
             };
-            ensure!(
-                expected.is_none() || expected == dependencies,
-                "Cargo reported a cache hit with changed dependencies for {}. Rebuild this target in a fresh target directory before publishing.",
-                path.display()
-            );
+            if let Some(expected) = expected.as_deref()
+                && Some(expected) != dependencies.as_deref()
+            {
+                let upgrade = match (old, paths.as_deref()) {
+                    (Some(r), Some(keys))
+                        if r.evidence.is_none() && r.outputs.get(path) == Some(hash) =>
+                    {
+                        expanded_coverage(path, r, keys, inputs, expected)?
+                    }
+                    _ => false,
+                };
+                ensure!(
+                    upgrade,
+                    "Cargo reported a cache hit with changed dependencies for {}. Rebuild this target in a fresh target directory before publishing.",
+                    path.display()
+                );
+                buildln!("Tracking additional inputs for {}", path.display());
+            }
         }
         known.insert(
             path.clone(),
@@ -362,7 +534,7 @@ pub fn build(
     cfg: &Recipe,
     opts: &Options,
     old: Option<&Receipt>,
-    inputs: &Hashes,
+    inputs: &mut Hashes,
     outputs: &mut Hashes,
     consumers: &mut Consumers,
     attempt: &mut Attempt,
@@ -374,13 +546,14 @@ pub fn build(
     let mut products = Products::default();
     let mut cached = Vec::new();
     let changes = report::dependency_changes(old, inputs);
+    let started = std::time::SystemTime::now();
     // Commit each verified Cargo step independently. A later cdylib failure
     // must not leave stale cache evidence for freshly rebuilt executables.
     let cache = Path::new(STATE).join("cargo.json");
     let mut record =
         |files: Hashes, library: bool, cached: &[PathBuf], attempt: &mut Attempt| -> Result<()> {
             attempt.phase("verification");
-            let known = check_reuse(&cache, old, inputs, &files, cached, consumers)
+            let known = check_reuse(&cache, old, inputs, &files, cached, consumers, started)
                 .context(Blocked("cargo_reuse"))?;
             let target = if cfg.app.is_some() {
                 image::HOST.to_owned()

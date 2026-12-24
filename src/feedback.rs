@@ -132,11 +132,11 @@ impl Run {
     }
 }
 
-fn collect(root: &Path) -> Result<(usize, Vec<Value>)> {
+fn collect(root: &Path) -> Result<(usize, Vec<Value>, usize)> {
     ensure!(root.is_dir(), "missing project");
     let state = root.join(STATE);
     match state.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new(), 0)),
         meta => ensure!(meta?.is_dir(), "invalid state directory"),
     }
     let _lock = project_lock(&state, true)?;
@@ -163,17 +163,14 @@ fn collect(root: &Path) -> Result<(usize, Vec<Value>)> {
     }
     paths.sort();
     let mut reports = Vec::new();
-    let mut remaining = 16 * 1024 * 1024_u64;
+    let mut remaining = report::HISTORY_BYTES;
+    let mut unreadable = 0;
     for path in paths {
-        let meta = path.symlink_metadata()?;
-        ensure!(
-            meta.is_file() && meta.len() <= remaining,
-            "invalid build log"
-        );
-        remaining -= meta.len();
-        let mut last: report::Summary = serde_json::from_slice(&fs::read(&path)?)?;
+        let Ok(Some(mut last)) = report::Summary::read(&path, &mut remaining) else {
+            unreadable += 1;
+            continue;
+        };
         let mut runs = std::mem::take(&mut last.prior_attempts);
-        runs.truncate(29);
         runs.insert(0, Run::from(&last));
         for run in &mut runs {
             run.redact()
@@ -199,7 +196,7 @@ fn collect(root: &Path) -> Result<(usize, Vec<Value>)> {
             "successful_timing_samples":last.samples.len(), "timings_by_kind":report::timing_groups(&last.samples), "attempts":runs}),
         );
     }
-    Ok((receipts, reports))
+    Ok((receipts, reports, unreadable))
 }
 
 #[test]
@@ -219,7 +216,8 @@ fn export_filters_untrusted_labels_and_limits_the_attempt_window() {
         serde_json::to_vec(&s).unwrap(),
     )
     .unwrap();
-    let (count, list) = collect(tmp.path()).unwrap();
+    let (count, list, unreadable) = collect(tmp.path()).unwrap();
+    assert_eq!(unreadable, 0);
     assert_eq!(count, 0);
     assert!(!json!(list).to_string().contains("private_canary"));
     assert_eq!(list[0]["attempts"].as_array().unwrap().len(), 30);
@@ -237,15 +235,23 @@ pub fn show(projects: &[PathBuf]) -> Result<bool> {
     let mut rows = Vec::new();
     for (i, root) in roots.iter().enumerate() {
         rows.push(match collect(root) {
-            Ok((receipts, logs)) => {
-                let status = if logs.is_empty() && receipts > 0 {
+            Ok((receipts, logs, unreadable)) => {
+                let status = if unreadable > 0 {
+                    ok = false;
+                    if logs.is_empty() {
+                        "unreadable"
+                    } else {
+                        "partial"
+                    }
+                } else if logs.is_empty() && receipts > 0 {
                     "receipt_only"
                 } else if logs.is_empty() {
                     "no_history"
                 } else {
                     "recorded"
                 };
-                json!({"project": i+1, "status": status,"receipt_files":receipts, "targets": logs})
+                json!({"project": i+1, "status": status,"receipt_files":receipts,
+                    "unreadable_targets":unreadable, "targets": logs})
             }
             Err(e) => {
                 ok = false;

@@ -71,7 +71,7 @@ impl Package {
             );
             result.extend(files);
         }
-        println!("Swift product: {}", product.display());
+        buildln!("Swift product: {}", product.display());
         Ok(result)
     }
 }

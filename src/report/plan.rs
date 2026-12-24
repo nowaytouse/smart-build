@@ -59,13 +59,19 @@ impl Decision {
             self.action.replace('_', " ").to_uppercase(),
             self.reason
         );
-        for (path, names) in impact {
+        for (path, names) in impact.iter().take(8) {
             let detail = if names.is_empty() {
                 "no per-product evidence".into()
             } else {
                 names.join(", ")
             };
             reportln!("  {} -> {detail}", path.display());
+        }
+        if impact.len() > 8 {
+            reportln!(
+                "  {} more changes. Use --plan --json for the complete list.",
+                impact.len() - 8
+            );
         }
         for (label, items) in [
             ("Expected reuse", &self.reuse),

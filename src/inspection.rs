@@ -15,6 +15,34 @@ impl std::fmt::Display for Issue {
 
 impl std::error::Error for Issue {}
 
+impl Issue {
+    pub fn new(path: &Path, reason: &'static str) -> Self {
+        Self {
+            component: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            reason,
+        }
+    }
+}
+
+pub fn check_file(path: &Path, expected: &str, executable: bool) -> Result<(), Issue> {
+    let reason = match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "missing",
+        Err(_) => "unreadable",
+        Ok(meta) if !meta.is_file() => "not_file",
+        Ok(_) if executable && check_executable(path).is_err() => "not_executable",
+        Ok(_) => match hash_file(path) {
+            Ok(hash) if hash == expected => return Ok(()),
+            Ok(_) => "changed",
+            Err(_) => "unreadable",
+        },
+    };
+    Err(Issue::new(path, reason))
+}
+
 #[derive(Serialize)]
 pub struct Products {
     pub state: &'static str,
@@ -43,33 +71,13 @@ impl Products {
                 continue;
             }
             result.total += 1;
-            let reason = match path.symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    result.missing += 1;
-                    "missing"
+            match check_file(path, expected, old.executables.contains(path)) {
+                Ok(()) => result.verified += 1,
+                Err(issue) => {
+                    result.missing += usize::from(issue.reason == "missing");
+                    result.issues.push(issue);
                 }
-                Err(_) => "unreadable",
-                Ok(meta) if !meta.is_file() => "not_file",
-                Ok(_) if old.executables.contains(path) && check_executable(path).is_err() => {
-                    "not_executable"
-                }
-                Ok(_) => match hash_file(path) {
-                    Ok(hash) if &hash == expected => {
-                        result.verified += 1;
-                        continue;
-                    }
-                    Ok(_) => "changed",
-                    Err(_) => "unreadable",
-                },
-            };
-            result.issues.push(Issue {
-                component: path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                reason,
-            });
+            }
         }
         result.state = if result.total == 0 {
             "not_required"

@@ -13,6 +13,8 @@ impl std::fmt::Display for Blocked {
             "child_exit" => f.write_str("child process exited unsuccessfully"),
             "cargo_build" => f.write_str("build failed"),
             "cargo_incomplete" | "cargo_stream" => f.write_str("incomplete Cargo evidence"),
+            "cargo_reuse" => f.write_str("cannot confirm Cargo reuse"),
+            "app_coordination" => f.write_str("cannot safely update the app"),
             _ => write!(f, "cannot validate {}", self.0),
         }
     }
@@ -145,13 +147,16 @@ impl std::fmt::Display for Estimate {
     }
 }
 
+pub const HISTORY_BYTES: u64 = 16 * 1024 * 1024;
+pub const HISTORY_LEN: usize = 30;
+
 pub fn prior(receipt: &Path) -> Summary {
     let mut next = Summary::default();
-    if let Some(mut last) = Summary::load(&receipt.with_extension("last.json")) {
+    if let Some(mut last) = Summary::load(receipt).0 {
         next.samples = std::mem::take(&mut last.samples);
         next.prior_attempts = std::mem::take(&mut last.prior_attempts);
-        next.prior_attempts.truncate(28);
         next.prior_attempts.insert(0, feedback::Run::from(&last));
+        next.prior_attempts.truncate(HISTORY_LEN - 1);
     }
     next
 }
@@ -398,15 +403,104 @@ fn history_combines_cargo_steps_without_inventing_missing_timings() {
 }
 
 impl Summary {
-    fn load(file: &Path) -> Option<Self> {
-        serde_json::from_slice(&fs::read(file).ok()?).ok()
+    fn describe(&self) -> Result<()> {
+        let ms = self
+            .phase_ms
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        let duration = match ms {
+            0..1000 => format!("{ms} ms"),
+            1000..60_000 => format!("{:.1}s", ms as f64 / 1000.),
+            _ => format!("{}m {}s", ms / 60_000, ms / 1000 % 60),
+        };
+        let mut details = vec![format!("{} at {}", self.outcome, self.phase), duration];
+        if self.built != 0 || self.reused != 0 {
+            details.push(format!("{} built, {} reused", self.built, self.reused));
+        }
+        if let Some(reason) = &self.reason {
+            details.push(reason.clone());
+        }
+        if let Some(child) = self.child {
+            if let Some(n) = child.signal {
+                details.push(format!("signal {n}"));
+            }
+            if let Some(n) = child.code {
+                details.push(format!("exit {n}"));
+            }
+        }
+        if self.publication_resumed {
+            details.push("resumed publication".into());
+        }
+        reportln!("Last attempt: {}", details.join(" | "));
+        if self.outcome == "unfinished" {
+            reportln!("No finish record. Run the build again to recheck completed work.");
+        }
+        if self.reason.as_deref() == Some("cargo_reuse") {
+            reportln!("Cargo cache conflict. Rebuild in a fresh target directory.");
+        } else if self.reason.as_deref() == Some("app_coordination") {
+            reportln!("Check app activity and lock permissions. Retry after active tasks finish.");
+        }
+        for (phase, budget) in &self.budgets {
+            if budget.effective != budget.requested
+                && let Some(n) = budget.effective
+            {
+                reportln!("  {phase} limited to {n} jobs ({})", budget.reason);
+            }
+        }
+        let unexplained: Vec<_> = self
+            .cargo_rebuild_dependency_changes
+            .iter()
+            .filter(|(_, n)| **n == 0)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !unexplained.is_empty() {
+            reportln!(
+                "Cargo rebuilt with no recorded dependency changes: {}. Check the toolchain, build scripts and cache.",
+                unexplained.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    pub fn read(path: &Path, remaining: &mut u64) -> Result<Option<Self>> {
+        use std::io::Read;
+        let Some(file) = state_file(path)? else {
+            return Ok(None);
+        };
+        ensure!(
+            file.metadata()?.len() <= *remaining,
+            "build history too large"
+        );
+        let mut bytes = Vec::new();
+        file.take(*remaining + 1).read_to_end(&mut bytes)?;
+        *remaining = remaining
+            .checked_sub(bytes.len() as u64)
+            .context("build history grew")?;
+        let mut last: Self = serde_json::from_slice(&bytes)?;
+        last.samples.truncate(HISTORY_LEN);
+        last.prior_attempts.truncate(HISTORY_LEN - 1);
+        Ok(Some(last))
+    }
+
+    fn load(receipt: &Path) -> (Option<Self>, Option<&'static str>) {
+        let mut budget = HISTORY_BYTES;
+        match Self::read(&receipt.with_extension("last.json"), &mut budget) {
+            Ok(last) => (last, None),
+            Err(_) => {
+                diagnostic!(
+                    "Warning: cannot read attempt history. Checking the build receipt independently."
+                );
+                (None, Some("unreadable"))
+            }
+        }
     }
 
     fn record(&mut self) {
         if !matches!(self.outcome.as_str(), "verified" | "deployed") {
             return;
         }
-        self.samples.truncate(29);
+        self.samples.truncate(HISTORY_LEN - 1);
         self.samples.insert(
             0,
             Sample {
@@ -490,7 +584,7 @@ impl Attempt {
 
     fn checkpoint(&self) {
         if let Err(error) = persist(&self.file, &self.data) {
-            eprintln!("Warning: could not record current build phase: {error}");
+            diagnostic!("Warning: could not record current build phase: {error}");
         }
     }
 
@@ -568,7 +662,7 @@ impl Attempt {
         });
         // Never report a verified publication as failed just because diagnostics failed.
         if let Err(e) = persist(&file, data) {
-            eprintln!("Warning: could not finalize build diagnostics: {e}");
+            diagnostic!("Warning: could not finalize build diagnostics: {e}");
         }
         result
     }
@@ -595,6 +689,9 @@ pub fn changes(
             "<revision>" => "revision",
             "<signing>" => "signing",
             "<recipe>" | "<builder>" | "SmartBuild.lock" => "configuration",
+            _ if path == Path::new(".cargo/config.toml") || path == Path::new(".cargo/config") => {
+                "configuration"
+            }
             "<swift-toolchain>" | "<macos-target>" => "toolchain",
             s if s.starts_with("<swift-") => "swift_components",
             s if s.starts_with("<env:") => "environment",
@@ -620,10 +717,7 @@ pub fn changes(
     Ok(counts)
 }
 
-fn describe(cfg: &Recipe, opts: &Options, previous: Option<&Receipt>) -> Result<()> {
-    if previous.is_none() {
-        reportln!("No prior build receipt");
-    }
+fn describe(cfg: &Recipe, opts: &Options) -> Result<()> {
     if let Some(package) = &cfg.swift_package {
         reportln!(
             "SwiftPM release: {} ({} resources)",
@@ -720,9 +814,10 @@ pub fn inspect(
         .as_ref()
         .zip(origin.and_then(|o| o.sdk_build.as_ref()))
         .map(|(now, saved)| now != saved);
+    let mut changed_paths = Vec::new();
     let changes = changes(old, inputs, |line| {
-        if !opts.json {
-            report_line(line)?;
+        if !opts.json && !opts.plan {
+            changed_paths.push(line.to_string());
         }
         Ok(())
     })?;
@@ -758,11 +853,27 @@ pub fn inspect(
     } else {
         "verified"
     };
+    let next_step = match state {
+        "no_receipt" => {
+            Some("Check the target and profile, then run smart-build to create a receipt.")
+        }
+        "delivery_mismatch" => {
+            Some("Check the selected copy and its signature before replacing anything.")
+        }
+        "artifact_mismatch" => Some("Rebuild the affected products, then repeat --check."),
+        "inputs_changed" if opts.installed.is_some() => {
+            Some("Rebuild and update the selected copy, then repeat --check.")
+        }
+        "inputs_changed" => {
+            Some("Run smart-build with the same build options, then repeat --check.")
+        }
+        _ => None,
+    };
     let bundle_files = products
         .as_ref()
         .filter(|_| matches!(bundle, Some(Ok(_))))
         .map(|p| p.bundle_files);
-    let mut last = Summary::load(&receipt.with_extension("last.json"));
+    let (mut last, history_issue) = Summary::load(receipt);
     let samples = last
         .as_mut()
         .map(|s| std::mem::take(&mut s.samples))
@@ -799,7 +910,8 @@ pub fn inspect(
         reportln!(
             "{}",
             serde_json::json!({
-                "verification_scope":scope,
+                "verification_scope":scope, "next_step":next_step,
+                "receipt_schema": old.map(|r| r.schema),
                 "schema": 1, "status": state, "backend":backend, "builder":env!("SMART_BUILD_REVISION"),
                 "builder_version": env!("CARGO_PKG_VERSION"), "builder_source":versions::source(),
                 "builder_policy": {"minimum":cfg.minimum_smart_build,"pinned":inputs.contains_key(Path::new("<builder>"))},
@@ -822,53 +934,85 @@ pub fn inspect(
                 "changed_dependencies_by_product":affected,
                 "artifacts_verified": raw.as_ref().map(Result::is_ok).or_else(|| products.as_ref().filter(|p| p.total>0).map(|p| p.issues.is_empty())),
                 "artifacts":products, "bundle_files_verified":bundle_files,
+                "artifact_issue":raw.as_ref().and_then(|r|r.as_ref().err()).and_then(|e|e.downcast_ref::<inspection::Issue>()),
                 "bundle_verified": bundle.as_ref().map(Result::is_ok),
                 "bundle_issue": bundle.as_ref().and_then(|r|r.as_ref().err()).and_then(|e|e.downcast_ref::<inspection::Issue>()),
-                "installed_revision":installed, "runtime":process, "last_attempt":last, "recent_builds":samples, "history":history(&samples)
+                "installed_revision":installed, "runtime":process, "last_attempt":last, "history_issue":history_issue,
+                "recent_builds":samples, "history":history(&samples)
             })
         );
     } else {
-        if opts.status || opts.plan {
-            let minimum = cfg
-                .minimum_smart_build
-                .as_deref()
-                .map(|m| format!(" (minimum {m})"))
-                .unwrap_or_default();
-            reportln!(
-                "Smart Build {}{minimum} via {} ({})",
-                env!("CARGO_PKG_VERSION"),
-                versions::source(),
-                env!("SMART_BUILD_REVISION")
-            );
+        let outcome = match state {
+            "verified" if opts.installed.is_some() => "Selected app matches the tracked inputs.",
+            "verified" if cfg.app.is_some() => {
+                "Verified. The installed app matches the tracked inputs."
+            }
+            "verified" => "Verified. Tracked inputs and outputs match.",
+            "no_receipt" => "No receipt for this target and profile.",
+            "inputs_changed" => "Inputs changed since the last verified build.",
+            "delivery_mismatch" => "Cannot verify the app at this destination.",
+            _ => "Build products are missing or have changed.",
+        };
+        reportln!("{outcome}");
+        if let Some(step) = next_step {
+            reportln!("{step}");
         }
-        reportln!("Scope: {scope}");
-        if state == "no_receipt" {
-            reportln!(
-                "No receipt for this configuration. Check the target and profile. Use --feedback to list recorded attempts."
-            );
+        if let Some(Err(e)) = &bundle {
+            reportln!("Delivery needs attention: {e:#}");
         }
-        if let Some(current) = worktree {
-            reportln!("{}", current.describe("Current Git"));
-            if current.other_tracked_changes > 0 {
-                reportln!(
-                    "Other tracked changes fall outside the current input snapshot. Declare any embedded files in recipe inputs."
-                );
-                if opts.plan {
-                    for path in current.outside {
-                        reportln!("  Outside snapshot: {path:?}");
-                    }
-                }
+        if let Some(Err(e)) = &raw {
+            if let Some(issue) = e.downcast_ref::<inspection::Issue>() {
+                reportln!("Output needs attention: {issue}");
+            } else {
+                reportln!("Output needs attention: {e:#}");
             }
         }
-        if opts.status
-            && let Some(built) = origin.and_then(|source| source.git.as_ref())
+        reportln!("Scope: {scope}");
+        if let Some(n) = bundle_files {
+            reportln!("Installed app: verified signature, identity and all {n} files.");
+        }
+        if let Some(products) = products
+            && (!opts.check || !products.issues.is_empty())
         {
-            reportln!("{}", built.describe("Built from Git"));
+            products.describe()?;
+        }
+        if opts.status {
+            if old.is_some_and(|r| r.schema == 0) && (cfg.cargo_bins() || cfg.cdylib.is_some()) {
+                reportln!(
+                    "Legacy receipt. Run a normal build to refresh the Cargo dependency list."
+                );
+            }
+            if let Some(revision) = source_revision {
+                reportln!(
+                    "Source {revision}, installed {}.",
+                    installed.unwrap_or("unverified")
+                );
+            }
+            if let Some(activity) = process {
+                reportln!("Bundle processes: {activity} (loaded version not established)");
+            }
+            if let Some(summary) = last {
+                summary.describe()?;
+            }
+        }
+        for line in changed_paths {
+            reportln!("{line}");
+        }
+        if let Some(current) = worktree {
+            if opts.plan {
+                reportln!("{}", current.describe("Current Git"));
+                for path in current.outside {
+                    reportln!("  Outside snapshot: {path:?}");
+                }
+            } else if current.other_tracked_changes > 0 {
+                reportln!(
+                    "Git changes outside this check: {}. See --plan.",
+                    current.other_tracked_changes
+                );
+            }
         }
         if (opts.status || opts.plan) && versions::path_differs() {
-            reportln!(
-                "PATH selects another smart-build. Run this CLI with --versions to compare installations."
-            );
+            reportln!("PATH selects another smart-build. Use --versions to compare.");
         }
         if let (Some(decision), Some(impact)) = (decision, impact) {
             if cfg.app.is_some() {
@@ -896,7 +1040,7 @@ pub fn inspect(
             decision.describe(&impact)?;
             if decision.action != "up_to_date" {
                 reportln!("Configured recipe (conditional):");
-                describe(cfg, opts, old)?;
+                describe(cfg, opts)?;
             }
             if let Some(estimate) = estimate {
                 reportln!("{estimate}");
@@ -910,178 +1054,9 @@ pub fn inspect(
                     tools.join(", ")
                 );
             }
-            if !affected.is_empty() {
-                reportln!(
-                    "Changed dependencies per product from the last Cargo build (Cargo decides what to rebuild):"
-                );
-                for (name, count) in affected {
-                    reportln!("  {name}: {count}");
-                }
-            }
         }
-        if old.is_some() && changes.is_empty() && opts.plan {
-            reportln!("Declared inputs unchanged");
-        }
-        if let Some(n) = bundle_files {
-            reportln!("Installed app: verified signature, identity and all {n} files.");
-            if state == "inputs_changed" {
-                reportln!(
-                    "This verified copy differs from the current inputs. Build to deliver the changes."
-                );
-            }
-        }
-        if let Some(products) = products {
-            products.describe()?;
-        }
-        if let Some(Err(e)) = &bundle {
-            reportln!("Delivery needs attention: {e:#}");
-        } else if let Some(Err(e)) = &raw {
-            reportln!("Output needs attention: {e:#}");
-        }
-        if opts.status || opts.check && state != "verified" {
-            reportln!("Current {backend} status: {state}");
-        }
-        if opts.status {
-            if let Some(revision) = source_revision {
-                reportln!(
-                    "Source revision: {revision}, verified installed revision: {}",
-                    installed.unwrap_or("not verified")
-                );
-            }
-            if let Some(activity) = process {
-                reportln!("Bundle processes: {activity} (loaded version not established)");
-            }
-            if let Some(stats) = history(&samples) {
-                reportln!(
-                    "Last {} successful builds by type (excluding staged and unchanged apps):",
-                    stats.sample_count
-                );
-                for (kind, group) in stats.groups {
-                    reportln!(
-                        "  {kind}: {} samples, median {} ms",
-                        group.sample_count,
-                        group.median_ms
-                    );
-                }
-                for (name, counts) in stats.components {
-                    reportln!(
-                        "  {name}: {}",
-                        counts
-                            .iter()
-                            .map(|(source, n)| format!("{source} {n}"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
-                }
-                reportln!("Latest successful build: {}", stats.latest_kind);
-                if let Some(delta) = stats.latest_delta_ms {
-                    reportln!("  Change vs prior median of this type: {delta:+} ms");
-                }
-                if let Some(share) = stats.latest_cargo_percent {
-                    reportln!("  Cargo share of latest successful build: {share:.1}%");
-                }
-                for (name, ms) in stats.median_phase_ms {
-                    if ms > 0 {
-                        reportln!("  Median {name}: {ms} ms");
-                    }
-                }
-            }
-            if let Some(summary) = last {
-                reportln!("Last attempt: {} at {}.", summary.outcome, summary.phase);
-                if matches!(backend, "cargo" | "managed_app") {
-                    reportln!(
-                        "Components built: {}, reused: {}.",
-                        summary.built,
-                        summary.reused
-                    );
-                }
-                if let Some(reason) = &summary.reason {
-                    reportln!("  Failure: {reason}.");
-                }
-                if let Some(child) = summary.child {
-                    if let Some(sig) = child.signal {
-                        reportln!("  Child terminated by signal {sig}.");
-                    }
-                    if let Some(code) = child.code {
-                        reportln!("  Child exited with code {code}.");
-                    }
-                }
-                for (phase, budget) in &summary.budgets {
-                    let jobs = |n: Option<std::num::NonZeroUsize>| {
-                        n.map_or_else(|| "auto".to_owned(), |x| x.to_string())
-                    };
-                    reportln!(
-                        "  {phase} jobs: requested {}, effective {} ({})",
-                        jobs(budget.requested),
-                        jobs(budget.effective),
-                        budget.reason
-                    );
-                }
-                for action in ["built", "reused", "installed"] {
-                    let names: Vec<_> = summary
-                        .cargo_products
-                        .iter()
-                        .filter_map(|(name, state)| (state == action).then_some(name.as_str()))
-                        .collect();
-                    if !names.is_empty() {
-                        reportln!("  Rust products ({action}): {}", names.join(", "));
-                    }
-                }
-                let unexplained: Vec<_> = summary
-                    .cargo_rebuild_dependency_changes
-                    .iter()
-                    .filter_map(|(name, &count)| (count == 0).then_some(name.as_str()))
-                    .collect();
-                if !unexplained.is_empty() {
-                    reportln!(
-                        "  Cargo rebuilt with no recorded dependency changes: {}. Check build scripts, environment, toolchain and cache state.",
-                        unexplained.join(", ")
-                    );
-                }
-                if !summary.self_test_ms.is_empty() {
-                    reportln!("  Self-test details (overlapping timings, not additive):");
-                    for (name, ms) in &summary.self_test_ms {
-                        reportln!("    {name}: {ms} ms");
-                    }
-                }
-                if summary.outcome == "unfinished" {
-                    reportln!(
-                        "Build interrupted. Run a normal build to recheck the last completed work."
-                    );
-                }
-                if summary.reason.as_deref() == Some("cargo_reuse") {
-                    reportln!(
-                        "Could not confirm a Cargo cache hit. Retry with a fresh target directory."
-                    );
-                }
-                if summary.input_changes.len() == 1
-                    && summary.input_changes.contains_key("revision")
-                    && summary.built > 0
-                {
-                    reportln!(
-                        "Only the declared revision changed. Check whether build scripts embed it in shared code."
-                    );
-                } else {
-                    for (reason, count) in summary.input_changes {
-                        reportln!("  {reason}: {count} changed");
-                    }
-                }
-                if summary.publication_resumed {
-                    reportln!("  Resumed publication of a verified candidate.");
-                }
-                for (step, ms) in summary.phase_ms {
-                    reportln!("  {step}: {ms} ms");
-                }
-            }
-        }
-        if opts.check && state == "verified" {
-            if cfg.app.is_some() {
-                reportln!(
-                    "Declared inputs and installed app match. No rebuild required to use this app."
-                );
-            } else {
-                reportln!("Declared inputs and recorded outputs match.");
-            }
+        if opts.status && !samples.is_empty() {
+            reportln!("Full history and component timings: smart-build --status --json");
         }
     }
     Ok(!opts.check || state == "verified")

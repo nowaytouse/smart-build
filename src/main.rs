@@ -10,8 +10,20 @@ use std::{
 };
 use walkdir::WalkDir;
 
-// A reader such as head can close a report early. Keep the inspection's own
-// exit status, including a failed --check. Builds retain their normal output.
+// A closed progress pipe must never interrupt a build or an atomic app exchange.
+macro_rules! diagnostic {
+    ($($args:tt)*) => {{ let _ = writeln!(std::io::stderr().lock(), $($args)*); }};
+}
+
+macro_rules! buildln {
+    ($($args:tt)*) => {
+        if let Err(e) = crate::report_line(format_args!($($args)*)) {
+            diagnostic!("Warning: could not write build progress: {e}");
+        }
+    };
+}
+
+// Read-only reports still propagate output errors other than an early reader exit.
 fn report_line(line: std::fmt::Arguments<'_>) -> Result<()> {
     if let Err(error) = writeln!(std::io::stdout().lock(), "{line}")
         && error.kind() != std::io::ErrorKind::BrokenPipe
@@ -53,72 +65,91 @@ enum Installed {
 }
 
 #[derive(Parser)]
-#[command(version=concat!(env!("CARGO_PKG_VERSION"), " (", env!("SMART_BUILD_REVISION"), ")"),about, group=clap::ArgGroup::new("mode").args(["plan","check","status","verify","verify_binary","force","adopt","stage","cache","prune_staged","versions"]), group=clap::ArgGroup::new("inspection").args(["plan","check","status"]),
-group=clap::ArgGroup::new("destination_check").args(["status","check","verify"]))]
+#[command(
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SMART_BUILD_REVISION"), ")"),
+    about = "Build the current project and verify its outputs.",
+    after_help = "Start with smart-build --plan. Run smart-build to build, then smart-build --check to confirm.",
+    group = clap::ArgGroup::new("mode").args([
+        "plan", "check", "status", "verify", "verify_binary", "force", "adopt",
+        "stage", "cache", "prune_staged", "versions"
+    ]),
+    group = clap::ArgGroup::new("inspection").args(["plan", "check", "status"]),
+    group = clap::ArgGroup::new("destination_check").args(["status", "check", "verify"])
+)]
 struct Options {
-    /// Print local, anonymized build diagnostics as JSON for the selected projects
-    #[arg(long, exclusive = true, num_args = 0.., value_name = "PROJECT")]
-    feedback: Option<Vec<PathBuf>>,
-    /// Identify this CLI and other installations without executing them
-    #[arg(long, exclusive = true)]
-    versions: bool,
-    /// Project root (defaults to the current directory)
+    /// Project root
     #[arg(default_value = ".")]
     project: PathBuf,
-    /// Explicit trusted recipe, relative to the caller
-    #[arg(long)]
-    config: Option<PathBuf>,
-    /// Write live phase, component and heartbeat events to a new JSONL file
-    #[arg(long, conflicts_with_all=["inspection","verify","verify_binary","cache","prune_staged"],value_name="NEW_JSONL")]
-    events: Option<PathBuf>,
-    /// Limit Cargo, SwiftPM and swiftc workers for this invocation
-    #[arg(short='j',long,conflicts_with_all=["verify","verify_binary"])]
-    jobs: Option<std::num::NonZeroUsize>,
-    /// Target triple for a Cargo-only build, with an independent receipt per target
-    #[arg(long)]
-    target: Option<String>,
-    /// Use the development profile for a Cargo-only build
-    #[arg(long)]
-    debug: bool,
-    /// Show build steps and changed inputs without executing them
-    #[arg(long)]
+
+    /// Preview changes and expected work without building
+    #[arg(long, help_heading = "Inspect")]
     plan: bool,
-    /// Inspect the installed product, input drift and latest build attempt
-    #[arg(long)]
-    status: bool,
-    /// Emit a single JSON report for --status, --plan or --check
-    #[arg(long, requires = "inspection")]
-    json: bool,
-    /// Check this exact copy of a managed .app, relative to the caller (read-only)
-    #[arg(long, requires = "destination_check", value_name = "APP")]
-    installed: Option<PathBuf>,
-    /// Compare inputs and artifacts with the last successful build
-    #[arg(long)]
+    /// Compare inputs and outputs. Exit 1 unless they match
+    #[arg(long, help_heading = "Inspect")]
     check: bool,
-    /// Verify recorded outputs, or inspect a signed external bundle directly
-    #[arg(long)]
+    /// Show the current state and last build attempt
+    #[arg(long, help_heading = "Inspect")]
+    status: bool,
+    /// Verify outputs only, without checking source freshness
+    #[arg(long, help_heading = "Inspect")]
     verify: bool,
-    /// Inspect a native binary for --target without executing it or changing the project
-    #[arg(long, requires = "target", conflicts_with_all = ["config", "debug"])]
-    verify_binary: Option<PathBuf>,
-    /// Reassemble the app even with unchanged inputs. Cargo retains its cache
-    #[arg(long)]
-    force: bool,
-    /// Build a verified candidate in private staging without publishing it
-    #[arg(long)]
+    /// Select an exact app copy for --check, --status or --verify
+    #[arg(
+        long,
+        help_heading = "Inspect",
+        requires = "destination_check",
+        value_name = "APP"
+    )]
+    installed: Option<PathBuf>,
+    /// Include full details for --plan, --check or --status
+    #[arg(long, help_heading = "Inspect", requires = "inspection")]
+    json: bool,
+
+    /// Trusted recipe path, relative to the caller
+    #[arg(long, help_heading = "Build", value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// Limit compiler workers for this run
+    #[arg(short='j', long, help_heading = "Build", conflicts_with_all = ["verify","verify_binary"])]
+    jobs: Option<std::num::NonZeroUsize>,
+    /// Select a Cargo target with an independent receipt
+    #[arg(long, help_heading = "Build", value_name = "TRIPLE")]
+    target: Option<String>,
+    /// Use the Cargo development profile
+    #[arg(long, help_heading = "Build")]
+    debug: bool,
+
+    /// Build and test a private preview without installing it
+    #[arg(long, help_heading = "Managed macOS apps")]
     stage: bool,
-    /// Repackage without compiling, or use =rust to rebuild Swift and isolated Rust binaries
-    #[arg(long, requires = "stage", num_args=0..=1, require_equals=true, default_missing_value="all")]
+    /// With --stage, reuse an installation. Use =rust to allow partial rebuilds
+    #[arg(long, help_heading = "Managed macOS apps", requires = "stage", num_args=0..=1,
+        require_equals=true, default_missing_value="all", value_name="SCOPE")]
     from_installed: Option<Installed>,
-    /// Report project state bytes and retained macOS candidates without removing files
-    #[arg(long)]
-    cache: bool,
-    /// Remove one intact, idle --stage preview by directory name from --cache
-    #[arg(long, value_name = "CANDIDATE")]
-    prune_staged: Option<String>,
-    /// Replace a verified same-ID legacy app once, preserving its previous bundle
-    #[arg(long)]
+    /// Reassemble the app. Cargo retains its cache
+    #[arg(long, help_heading = "Managed macOS apps")]
+    force: bool,
+    /// Adopt a verified same-ID app once and keep the old copy
+    #[arg(long, help_heading = "Managed macOS apps")]
     adopt: bool,
+    /// List state sizes and retained previews
+    #[arg(long, help_heading = "Managed macOS apps")]
+    cache: bool,
+    /// Remove one verified, idle preview listed by --cache
+    #[arg(long, help_heading = "Managed macOS apps", value_name = "CANDIDATE")]
+    prune_staged: Option<String>,
+
+    /// Record build progress in a new JSONL file
+    #[arg(long, help_heading = "Diagnostics", conflicts_with_all=["inspection","verify","verify_binary","cache","prune_staged"], value_name="NEW_JSONL")]
+    events: Option<PathBuf>,
+    /// Summarize local build logs as redacted JSON. No uploads
+    #[arg(long, help_heading = "Diagnostics", exclusive = true, num_args = 0.., value_name = "PROJECT")]
+    feedback: Option<Vec<PathBuf>>,
+    /// Identify this CLI and other installations without running them
+    #[arg(long, help_heading = "Diagnostics", exclusive = true)]
+    versions: bool,
+    /// Inspect a native executable for --target without running it
+    #[arg(long, help_heading = "Diagnostics", requires = "target", conflicts_with_all = ["config", "debug"], value_name="FILE")]
+    verify_binary: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize)]
@@ -197,6 +228,8 @@ type Consumers = BTreeMap<PathBuf, Vec<String>>;
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     #[serde(default)]
+    schema: u8,
+    #[serde(default)]
     executables: Vec<PathBuf>,
     inputs: Hashes,
     outputs: Hashes,
@@ -204,6 +237,55 @@ struct Receipt {
     origin: Option<provenance::Origin>,
     #[serde(default)]
     consumers: Consumers,
+    #[serde(default)]
+    evidence: Option<String>,
+}
+
+// Bind the complete inventory so a valid JSON subset cannot pass verification.
+fn evidence(
+    inputs: &Hashes,
+    outputs: &Hashes,
+    executables: &[impl Serialize],
+    consumers: &Consumers,
+) -> Result<String> {
+    Ok(blake3::hash(&serde_json::to_vec(&(
+        inputs,
+        outputs,
+        executables,
+        consumers,
+    ))?)
+    .to_string())
+}
+
+impl Receipt {
+    fn load(path: &Path, cfg: &Recipe, recipe: Option<&String>) -> Result<Option<Self>> {
+        let Some(r): Option<Self> = read_state(path)? else {
+            return Ok(None);
+        };
+        ensure!(
+            !r.outputs.is_empty() && r.executables.iter().all(|p| r.outputs.contains_key(p)),
+            "incomplete output inventory in {}",
+            path.display()
+        );
+        match (r.schema, &r.evidence) {
+            (0, None) => (), // Receipts before 0.12 did not bind the inventory.
+            (1, Some(proof)) => ensure!(
+                *proof == evidence(&r.inputs, &r.outputs, &r.executables, &r.consumers)?,
+                "inconsistent dependency evidence or damaged receipt: {}",
+                path.display()
+            ),
+            _ => anyhow::bail!("unsupported or incomplete receipt: {}", path.display()),
+        }
+        if r.inputs.get(Path::new("<recipe>")) == recipe {
+            for name in &cfg.bins {
+                ensure!(
+                    r.outputs.keys().any(|p| cargo::matches_binary(p, name)),
+                    "receipt is missing the configured binary {name}"
+                );
+            }
+        }
+        Ok(Some(r))
+    }
 }
 
 fn component(name: &str) -> Result<()> {
@@ -226,6 +308,22 @@ fn relative(path: &Path) -> Result<()> {
         "expected a project-relative path: {}",
         path.display()
     );
+    Ok(())
+}
+
+fn input_path(path: &Path) -> Result<()> {
+    relative(path)?;
+    for parent in path
+        .ancestors()
+        .skip(1)
+        .take_while(|d| !d.as_os_str().is_empty())
+    {
+        ensure!(
+            parent.symlink_metadata()?.is_dir(),
+            "invalid input directory: {}",
+            parent.display()
+        );
+    }
     Ok(())
 }
 
@@ -336,32 +434,40 @@ fn project_pin() -> Result<Option<String>> {
     Ok(None)
 }
 
-fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
+fn inputs(cfg: &Recipe, config: &Path, opts: &Options) -> Result<Hashes> {
     let mut paths = cfg.inputs.clone();
+    let cargo = cfg.cargo_bins() || cfg.cdylib.is_some();
     if cfg.swift_package.is_some() {
         paths.extend([PathBuf::from("Package.swift"), "Sources".into()]);
         if Path::new("Package.resolved").try_exists()? {
             paths.push("Package.resolved".into());
         }
     }
-    if paths.is_empty() {
-        if cfg.cargo_bins() || cfg.cdylib.is_some() {
-            ensure!(
-                Path::new("Cargo.toml").is_file(),
-                "no Cargo.toml in the selected project; select a Cargo root or declare a SwiftPM product in SmartBuild.toml"
-            );
-            cargo::workspace_inputs(&mut paths)?;
-        }
-        for p in [
+    let discover = paths.is_empty();
+    if discover && cargo {
+        ensure!(
+            Path::new("Cargo.toml").is_file(),
+            "no Cargo.toml in the selected project; select a Cargo root or declare a SwiftPM product in SmartBuild.toml"
+        );
+        cargo::workspace_inputs(&mut paths)?;
+    }
+    if discover || cargo {
+        // Explicit source roots do not replace Cargo's build definition.
+        let roots: &[&str] = if discover {
+            &["src", "crates", ".cargo"]
+        } else {
+            &[".cargo/config.toml", ".cargo/config"]
+        };
+        for &p in [
             "Cargo.toml",
             "Cargo.lock",
-            "src",
-            "crates",
             "build.rs",
-            ".cargo",
             "rust-toolchain",
             "rust-toolchain.toml",
-        ] {
+        ]
+        .iter()
+        .chain(roots)
+        {
             if Path::new(p).try_exists()? {
                 paths.push(p.into());
             }
@@ -373,18 +479,7 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
         paths.extend(app.macos.paths());
     }
     for p in &paths {
-        relative(p)?;
-        for parent in p
-            .ancestors()
-            .skip(1)
-            .take_while(|d| !d.as_os_str().is_empty())
-        {
-            ensure!(
-                parent.symlink_metadata()?.is_dir(),
-                "invalid input directory: {}",
-                parent.display()
-            );
-        }
+        input_path(p)?;
     }
     paths.sort();
     paths.dedup_by(|child, parent| child.starts_with(&*parent));
@@ -406,7 +501,9 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
         "DEVELOPER_DIR",
     ]
     .into_iter()
-    .filter(|key| (cfg.cargo_bins() || cfg.cdylib.is_some()) && std::env::var_os(key).is_some());
+    .chain(cfg.target_dir.is_none().then_some("CARGO_TARGET_DIR"))
+    .chain(opts.target.is_none().then_some("CARGO_BUILD_TARGET"))
+    .filter(|key| cargo && std::env::var_os(key).is_some());
     for key in cfg
         .env_inputs
         .iter()
@@ -443,15 +540,19 @@ fn inputs(cfg: &Recipe, config: &Path) -> Result<Hashes> {
 }
 
 fn verify_outputs(old: &Receipt, cfg: &Recipe, opts: &Options) -> Result<()> {
-    ensure!(!old.outputs.is_empty(), "empty output receipt");
-    for path in &old.executables {
-        check_executable(path)?;
+    for (path, expected) in &old.outputs {
+        if let Err(issue) = inspection::check_file(path, expected, old.executables.contains(path)) {
+            return Err(anyhow::Error::new(issue).context(format!(
+                "artifact changed or unavailable: {}",
+                path.display()
+            )));
+        }
     }
-    compare_files(&old.outputs)?;
     if cfg.external.is_none() && cfg.swift_package.is_none() {
         let target = image::cargo_target(opts.target.as_deref())?;
         for path in old.outputs.keys() {
-            image::verify(path, &target, false)?;
+            image::verify(path, &target, false)
+                .with_context(|| inspection::Issue::new(path, "invalid_image"))?;
         }
     }
     Ok(())
@@ -515,7 +616,7 @@ fn main() -> std::process::ExitCode {
         if let (Err(error), Some(path)) = (&result, pending)
             && let Err(e) = progress::preflight_error(&path, error)
         {
-            eprintln!("Warning: could not record preflight error: {e:#}");
+            diagnostic!("Warning: could not record preflight error: {e:#}");
         }
         result
     })();
@@ -524,19 +625,20 @@ fn main() -> std::process::ExitCode {
         Ok(false) => ExitCode::FAILURE,
         Err(err) => {
             if opts.json {
-                let status = match err.downcast_ref::<fs::TryLockError>() {
-                    Some(fs::TryLockError::WouldBlock) => "build_active",
-                    _ => "blocked",
-                };
                 let reason = feedback::reason(&err);
+                let status = if reason == "build_active" {
+                    reason
+                } else {
+                    "blocked"
+                };
                 if let Err(error) = report_line(format_args!(
                     "{}",
                     serde_json::json!({"schema":1, "status":status, "reason":reason})
                 )) {
-                    eprintln!("Error writing report: {error}");
+                    diagnostic!("Error writing report: {error}");
                 }
             }
-            eprintln!("Error: {err:#} [{}]", feedback::reason(&err));
+            diagnostic!("Error: {err:#} [{}]", feedback::reason(&err));
             if !opts.json
                 && matches!(
                     err.downcast_ref::<Blocked>().map(|b| b.0),
@@ -544,7 +646,7 @@ fn main() -> std::process::ExitCode {
                 )
                 && let Err(error) = versions::show()
             {
-                eprintln!("Error writing versions: {error}");
+                diagnostic!("Error writing versions: {error}");
             }
             ExitCode::FAILURE
         }
@@ -611,11 +713,8 @@ fn execute(opts: &Options, pending: &mut Option<PathBuf>) -> Result<bool> {
     } else {
         "receipt.json".into()
     });
-    let previous: Option<Receipt> = if receipt.try_exists()? {
-        Some(serde_json::from_slice(&fs::read(&receipt)?).context(Blocked("receipt"))?)
-    } else {
-        None
-    };
+    let previous =
+        Receipt::load(&receipt, &cfg, recipe_hash.as_ref()).context(Blocked("receipt"))?;
     #[cfg(not(target_os = "macos"))]
     ensure!(
         opts.plan || (cfg.app.is_none() && cfg.external.is_none()),
@@ -676,7 +775,11 @@ fn execute(opts: &Options, pending: &mut Option<PathBuf>) -> Result<bool> {
         reportln!("Recorded artifacts verified. Source freshness not checked.");
         return Ok(true);
     }
-    let before = inputs(&cfg, &config).context(Blocked("inputs"))?;
+    let mut before = inputs(&cfg, &config, opts).context(Blocked("inputs"))?;
+    let prior_cargo = previous
+        .as_ref()
+        .filter(|_| cfg.cargo_bins() || cfg.cdylib.is_some());
+    let extra = cargo::previous_inputs(&mut before, prior_cargo).context(Blocked("inputs"))?;
     ensure!(
         before.get(Path::new("<builder>")) == pin.as_ref(),
         "SmartBuild.lock changed during planning"
@@ -688,9 +791,9 @@ fn execute(opts: &Options, pending: &mut Option<PathBuf>) -> Result<bool> {
     if read_only {
         return report::inspect(&cfg, opts, &receipt, previous.as_ref(), &before, &config);
     }
-    let origin = provenance::Origin::capture(&cfg, &before, &config)?;
+    let mut origin = provenance::Origin::capture(&cfg, &before, &config)?;
     let changes = report::changes(previous.as_ref(), &before, |line| {
-        println!("{line}");
+        buildln!("{line}");
         Ok(())
     })?;
     let prior = report::prior(&receipt);
@@ -738,18 +841,29 @@ fn execute(opts: &Options, pending: &mut Option<PathBuf>) -> Result<bool> {
                     outputs.extend(snapshot([e.bundle.clone()])?);
                 }
             } else {
+                let initial_count = before.len();
                 let artifacts = cargo::build(
                     &cfg,
                     opts,
                     previous.as_ref(),
-                    &before,
+                    &mut before,
                     &mut outputs,
                     &mut consumers,
                     attempt,
                 )?;
+                let mut changed = before.len() != initial_count;
+                for key in extra {
+                    if !consumers.contains_key(&key) {
+                        before.remove(&key);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    origin.refresh_inputs(&before, &config)?;
+                }
                 attempt.phase("verification");
                 if opts.from_installed.is_none() && !artifacts.bins.is_empty() {
-                    println!("Cargo executables: {}", artifacts.bins.len());
+                    buildln!("Cargo executables: {}", artifacts.bins.len());
                 }
                 if let Some(a) = &cfg.app {
                     #[cfg(not(target_os = "macos"))]
@@ -758,7 +872,7 @@ fn execute(opts: &Options, pending: &mut Option<PathBuf>) -> Result<bool> {
                     {
                         let current = || {
                             ensure!(
-                                inputs(&cfg, &config)? == before,
+                                current_inputs(&cfg, &config, opts, &consumers)? == before,
                                 "inputs changed during build"
                             );
                             if opts.from_installed.is_some() {
@@ -800,13 +914,25 @@ fn execute(opts: &Options, pending: &mut Option<PathBuf>) -> Result<bool> {
                 }
             }
             ensure!(
-                inputs(&cfg, &config)? == before,
+                current_inputs(&cfg, &config, opts, &consumers)? == before,
                 "inputs changed during build; receipt not updated"
             );
+            compare_files(&outputs)?;
             save(&receipt, &before, &outputs, &origin, &consumers, None)
         })
     })?;
     Ok(true)
+}
+
+fn current_inputs(
+    cfg: &Recipe,
+    config: &Path,
+    opts: &Options,
+    consumers: &Consumers,
+) -> Result<Hashes> {
+    let mut now = inputs(cfg, config, opts)?;
+    cargo::include_files(&mut now, consumers.keys(), None)?;
+    Ok(now)
 }
 
 fn validate_recipe(cfg: &Recipe, opts: &Options) -> Result<()> {
@@ -967,12 +1093,46 @@ fn save(
     } else {
         outputs
     };
+    let proof = evidence(inputs, outputs, &executables, consumers)?;
     persist(
         receipt,
-        &serde_json::json!({"inputs":inputs,"outputs":outputs,"executables":executables,"origin":origin,"consumers":consumers}),
+        &serde_json::json!({
+            "schema":1, "inputs":inputs, "outputs":outputs, "executables":executables,
+            "origin":origin, "consumers":consumers, "evidence":proof
+        }),
     )?;
-    println!("Build verified. Receipt: {}", receipt.display());
+    buildln!("Build verified. Receipt: {}", receipt.display());
     Ok(())
+}
+
+fn state_file(path: &Path) -> Result<Option<fs::File>> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(m) => ensure!(
+            m.is_file(),
+            "expected a regular state file: {}",
+            path.display()
+        ),
+    }
+    let mut options = fs::File::options();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.read(true).open(path)?;
+    ensure!(file.metadata()?.is_file(), "invalid state file");
+    Ok(Some(file))
+}
+
+fn read_state<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    state_file(path)?
+        .map(|file| {
+            serde_json::from_reader(BufReader::new(file))
+                .with_context(|| format!("read {}", path.display()))
+        })
+        .transpose()
 }
 
 fn persist(path: &Path, value: &impl Serialize) -> Result<()> {

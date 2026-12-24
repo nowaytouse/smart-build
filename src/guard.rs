@@ -146,7 +146,7 @@ pub fn compiler_jobs(requested: Option<NonZeroUsize>) -> (progress::Budget, Vec<
                 error.downcast_ref::<std::fs::TryLockError>(),
                 Some(std::fs::TryLockError::WouldBlock)
             ) {
-                eprintln!("Compiler coordination unavailable: {error:#}");
+                diagnostic!("Compiler coordination unavailable: {error:#}");
             }
             Vec::new()
         }
@@ -161,7 +161,7 @@ pub fn compiler_jobs(requested: Option<NonZeroUsize>) -> (progress::Budget, Vec<
     if let Some(limit) = decision.effective
         && decision.effective != requested
     {
-        eprintln!("Compiler jobs limited to {limit} ({})", decision.reason);
+        diagnostic!("Compiler jobs limited to {limit} ({})", decision.reason);
     }
     (decision, held)
 }

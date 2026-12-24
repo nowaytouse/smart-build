@@ -92,8 +92,7 @@ pub(crate) fn reconcile(a: &Bundle, receipt: Option<&Receipt>, inspect_only: boo
         "interrupted publication at {}. Run a normal build to reconcile it",
         path.display()
     );
-    let job: Journal =
-        serde_json::from_slice(&fs::read(&path)?).context("invalid publication journal")?;
+    let job: Journal = read_state(&path)?.context("missing publication journal")?;
     let dir = candidate_dir(&job.candidate)?;
     let dest = PathBuf::from(format!("{}.app", a.name));
     let staged = dir.join(&dest);
@@ -102,9 +101,9 @@ pub(crate) fn reconcile(a: &Bundle, receipt: Option<&Receipt>, inspect_only: boo
     let recorded = receipt.map(|r| recorded_files(&dest, r));
     if live.as_ref() == Some(&job.next) && recorded == live {
         verify_at(a, receipt.context("missing publication receipt")?, &dest)?;
-        println!("Recovered committed publication: {}", dest.display());
+        buildln!("Recovered committed publication: {}", dest.display());
     } else if live == job.previous {
-        println!("Previous installation is intact: {}", dest.display());
+        buildln!("Previous installation is intact: {}", dest.display());
     } else {
         ensure!(
             live.as_ref() == Some(&job.next)
@@ -138,11 +137,11 @@ pub(crate) fn reconcile(a: &Bundle, receipt: Option<&Receipt>, inspect_only: boo
                 Ok(())
             })?;
         }
-        println!("Rolled back interrupted publication: {}", dest.display());
+        buildln!("Rolled back interrupted publication: {}", dest.display());
     }
     finish(a, &dir)?;
     if dir.try_exists()? {
-        println!("Recovery directory retained: {}", dir.display());
+        buildln!("Recovery directory retained: {}", dir.display());
     }
     Ok(())
 }

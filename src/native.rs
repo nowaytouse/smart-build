@@ -330,7 +330,7 @@ impl Mac {
         jobs: Option<std::num::NonZeroUsize>,
         attempt: &mut Attempt,
     ) -> Result<()> {
-        println!("Compiling Swift: {}", host.display());
+        buildln!("Compiling Swift: {}", host.display());
         let mut command = self.swift_command(sources, helper)?;
         let (jobs, _slot) = attempt.compiler_jobs(jobs);
         if let Some(jobs) = jobs {

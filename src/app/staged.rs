@@ -18,20 +18,14 @@ pub(super) fn mark(app: &Path, files: &Hashes) -> Result<()> {
 fn checked(a: &Bundle, name: &str) -> Result<PathBuf> {
     let dir = recovery::private_candidate(name)?;
     let marker = dir.join(MARKER);
-    ensure!(
-        marker
-            .symlink_metadata()
-            .context("no readable preview receipt; ownership unproven")?
-            .is_file(),
-        "invalid preview receipt"
-    );
+    let saved: String =
+        read_state(&marker)?.context("no readable preview receipt; ownership unproven")?;
     ensure!(
         fs::read_dir(&dir)?.count() == 2,
         "extra files in preview directory"
     );
     let dest = a.destination();
     let app = dir.join(&dest);
-    let saved: String = serde_json::from_slice(&fs::read(&marker)?)?;
     ensure!(
         saved == proof(&app, &relocated(&app, &dest)?)?,
         "preview changed"
@@ -50,7 +44,7 @@ pub(crate) fn manage(a: &Bundle, remove: Option<&str>) -> Result<()> {
         fs::remove_dir_all(dir.join(a.destination()))?;
         fs::remove_file(dir.join(MARKER))?;
         fs::remove_dir(&dir)?;
-        println!("Removed verified preview {name}");
+        buildln!("Removed verified preview {name}");
         return Ok(());
     }
     let mut sizes = BTreeMap::<String, u64>::new();

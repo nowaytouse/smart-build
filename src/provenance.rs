@@ -112,6 +112,12 @@ fn version_output(tool: &str, arg: &str) -> Option<String> {
 }
 
 impl Origin {
+    pub fn refresh_inputs(&mut self, inputs: &Hashes, config: &Path) -> Result<()> {
+        self.input_digest = blake3::hash(&serde_json::to_vec(inputs)?).to_string();
+        self.git = Worktree::read(inputs, config);
+        Ok(())
+    }
+
     /// Planning advice only. An already delivered App does not require a compiler.
     pub fn toolchain_changes(&self) -> Option<Vec<&'static str>> {
         let mut changed = Vec::new();
@@ -133,21 +139,20 @@ impl Origin {
 
     pub fn capture(cfg: &Recipe, inputs: &Hashes, config: &Path) -> Result<Self> {
         let rust = cfg.cargo_bins() || cfg.cdylib.is_some();
-        let git = Worktree::read(inputs, config);
-        if let Some(state) = &git {
-            println!("{}", state.describe("Build source"));
-        }
-        Ok(Self {
+        let mut origin = Self {
             builder: env!("CARGO_PKG_VERSION").into(),
             sdk_build: sdk_build(),
             architecture: Some(std::env::consts::ARCH.into()),
             builder_revision: env!("SMART_BUILD_REVISION").into(),
-            git,
+            git: None,
             rustc: if rust { version("rustc") } else { None },
             cargo: if rust { version("cargo") } else { None },
-            input_digest: blake3::hash(&serde_json::to_vec(inputs)?)
-                .to_hex()
-                .to_string(),
-        })
+            input_digest: String::new(),
+        };
+        origin.refresh_inputs(inputs, config)?;
+        if let Some(state) = &origin.git {
+            buildln!("{}", state.describe("Build source"));
+        }
+        Ok(origin)
     }
 }

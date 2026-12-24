@@ -29,6 +29,10 @@ pub(crate) fn select(
     }
     let rebuild = if opts.from_installed == Some(Installed::All) {
         ensure!(
+            old.evidence.is_some() || !(cfg.cargo_bins() || cfg.cdylib.is_some()),
+            "run a normal build once to record Cargo dependencies before repackaging"
+        );
+        ensure!(
             old.inputs == *inputs,
             "inputs changed since installation. Run a normal build first"
         );
@@ -38,7 +42,7 @@ pub(crate) fn select(
         match plan {
             Ok(names) => names,
             Err(err) if by_default => {
-                eprintln!("Checking all products with Cargo: {err:#}");
+                diagnostic!("Checking all products with Cargo: {err:#}");
                 return Ok(Default::default());
             }
             Err(err) => return Err(err),
@@ -86,18 +90,18 @@ pub(crate) fn select(
                 products.inherited.insert(path.clone(), hash.clone());
             }
         }
-        for (p, names) in &old.consumers {
-            let keep: Vec<_> = names
-                .iter()
-                .filter(|n| !rebuild.contains(*n))
-                .cloned()
-                .collect();
-            if !keep.is_empty() {
-                consumers.insert(p.clone(), keep);
-            }
+    }
+    for (p, names) in &old.consumers {
+        let keep: Vec<_> = names
+            .iter()
+            .filter(|n| !rebuild.contains(*n))
+            .cloned()
+            .collect();
+        if !keep.is_empty() {
+            consumers.insert(p.clone(), keep);
         }
     }
-    println!("Reusing installed components from {}", dest.display());
+    buildln!("Reusing installed components from {}", dest.display());
     Ok(products)
 }
 
@@ -108,6 +112,10 @@ pub(crate) fn plan(
     inputs: &Hashes,
     automatic: bool,
 ) -> Result<Names> {
+    ensure!(
+        old.evidence.is_some(),
+        "run a normal build once to record Cargo dependencies"
+    );
     ensure!(
         !cfg.inputs.is_empty()
             && (cfg.cargo_bins() || cfg.cdylib.is_some())
