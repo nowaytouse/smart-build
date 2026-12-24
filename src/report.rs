@@ -914,6 +914,7 @@ pub fn inspect(
                 "receipt_schema": old.map(|r| r.schema),
                 "schema": 1, "status": state, "backend":backend, "builder":env!("SMART_BUILD_REVISION"),
                 "builder_version": env!("CARGO_PKG_VERSION"), "builder_source":versions::source(),
+                "conflicting_install_record":versions::conflict(),
                 "builder_policy": {"minimum":cfg.minimum_smart_build,"pinned":inputs.contains_key(Path::new("<builder>"))},
                 "target": if backend=="cargo" { Some(image::cargo_target(opts.target.as_deref())?) }
                     else if cfg.external.is_some() {None} else {Some(image::HOST.into())},

@@ -38,17 +38,45 @@ pub fn path_differs() -> bool {
         .is_some_and(|(first, current)| first != current)
 }
 
-fn recorded_version(path: &Path) -> Option<String> {
+#[derive(Serialize)]
+pub struct Install {
+    version: String,
+    revision: Option<String>,
+}
+
+impl std::fmt::Display for Install {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.version)?;
+        if let Some(revision) = &self.revision {
+            write!(f, " ({revision})")?;
+        }
+        Ok(())
+    }
+}
+
+pub fn conflict() -> Option<Install> {
+    let installed = recorded_install(&running_binary().ok()?)?;
+    (installed.version != env!("CARGO_PKG_VERSION")
+        || installed
+            .revision
+            .as_deref()
+            .is_some_and(|rev| rev != env!("SMART_BUILD_REVISION")))
+    .then_some(installed)
+}
+
+fn recorded_install(path: &Path) -> Option<Install> {
+    use std::io::Read;
+    const LIMIT: u64 = 1024 * 1024;
     let dir = path.parent()?;
     if !dir.ends_with("bin") {
         return None;
     }
-    let file = dir.parent()?.join(".crates.toml");
-    let meta = file.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > 1024 * 1024 {
+    let file = state_file(&dir.parent()?.join(".crates.toml")).ok()??;
+    let mut text = String::new();
+    if file.take(LIMIT + 1).read_to_string(&mut text).ok()? as u64 > LIMIT {
         return None;
     }
-    let data: toml::Table = toml::from_str(&fs::read_to_string(file).ok()?).ok()?;
+    let data: toml::Table = toml::from_str(&text).ok()?;
     let mut versions = data
         .get("v1")?
         .as_table()?
@@ -64,10 +92,20 @@ fn recorded_version(path: &Path) -> Option<String> {
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c))
                 && bins.as_array()?.iter().any(|v| v.as_str() == Some(name)))
-            .then_some(version)
+            .then_some((version, key))
         });
-    let version = versions.next()?;
-    versions.next().is_none().then(|| version.to_owned())
+    let (version, key) = versions.next()?;
+    // A git source may include credentials. Keep only its final commit ID.
+    let revision = key
+        .split_once(" (git+")
+        .and_then(|(_, source)| source.strip_suffix(')')?.rsplit_once('#'))
+        .map(|(_, rev)| rev)
+        .filter(|rev| rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase);
+    versions.next().is_none().then(|| Install {
+        version: version.to_owned(),
+        revision,
+    })
 }
 
 pub fn show() -> Result<()> {
@@ -103,7 +141,7 @@ pub fn show() -> Result<()> {
         if current.as_ref() == Some(&path) || !seen.insert(path.clone()) {
             continue;
         }
-        let label = recorded_version(&path).unwrap_or_else(|| "unavailable".into());
+        let label = recorded_install(&path).map_or_else(|| "unavailable".into(), |r| r.to_string());
         reportln!("{source}: {path:?} (Cargo record: {label}, not executed)");
     }
     Ok(())

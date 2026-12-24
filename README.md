@@ -150,8 +150,11 @@ publication. Signed copies never populate Cargo's target directory. Use
 `--versions` never executes a discovered binary or changes PATH. It checks
 absolute PATH entries, Cargo's bin directory and
 `~/.local/share/<lowercase project directory>/build-tools/bin`. A Cargo
-install record may be stale. Run the intended executable with `--version`
-to confirm the exact revision.
+install record may be stale. A mismatch between the running CLI and its Cargo
+version or Git revision produces a warning. JSON inspections report the
+conflicting version and revision in `conflicting_install_record`. The warning
+does not impose a version lock. Reinstall with a fresh `--target-dir` if Cargo
+reused an older executable, then confirm the revision with `--version`.
 
 Use `--cache` to list local state sizes before running `--prune-staged`.
 Only explicit previews created by 0.8 or newer qualify. The command checks

@@ -71,7 +71,50 @@ fn versions_identifies_the_first_cli_without_executing_it_or_loading_a_project()
 }
 
 #[test]
+fn a_stale_install_is_reported_even_when_the_version_number_matches() {
+    let tmp = project();
+    let root = tmp.path();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let name = format!("smart-build{}", std::env::consts::EXE_SUFFIX);
+    let exe = bin.join(&name);
+    fs::copy(env!("CARGO_BIN_EXE_smart-build"), &exe).unwrap();
+    let revision = "a".repeat(40);
+    let version = env!("CARGO_PKG_VERSION");
+    fs::write(
+        root.join(".crates.toml"),
+        format!("[v1]\n'smart-build {version} (git+https://private_canary/repo#{revision})' = ['{name}']"),
+    ).unwrap();
+    let out = Command::new(&exe)
+        .current_dir(root)
+        .arg("--versions")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let warning = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        warning.contains(&revision) && warning.contains("--target-dir"),
+        "{warning}"
+    );
+    assert!(!warning.contains("private_canary"));
+    for allowed in [true, false] {
+        if !allowed {
+            fs::write(root.join("SmartBuild.lock"), "invalid").unwrap();
+        }
+        let status = Command::new(&exe)
+            .current_dir(root)
+            .args(["--status", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(status.status.success(), allowed);
+        let details: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(details["conflicting_install_record"]["revision"], revision);
+        assert!(!details.to_string().contains("private_canary"));
+    }
+}
+
 #[cfg(unix)]
+#[test]
 fn path_alias_does_not_report_a_second_builder() {
     let tmp = project();
     let bin = tmp.path().join("alias");

@@ -601,6 +601,16 @@ fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
     let mut opts = Options::parse();
     let run = (|| -> Result<bool> {
+        if !opts.json
+            && opts.feedback.is_none()
+            && let Some(record) = versions::conflict()
+        {
+            diagnostic!(
+                "Warning: running smart-build {} ({}), Cargo records {record}. Reinstall with an empty --target-dir and confirm --version.",
+                env!("CARGO_PKG_VERSION"),
+                env!("SMART_BUILD_REVISION")
+            );
+        }
         if opts.versions {
             versions::show()?;
             return Ok(true);
@@ -633,7 +643,9 @@ fn main() -> std::process::ExitCode {
                 };
                 if let Err(error) = report_line(format_args!(
                     "{}",
-                    serde_json::json!({"schema":1, "status":status, "reason":reason})
+                    serde_json::json!({"schema":1, "status":status, "reason":reason,
+                        "builder_version":env!("CARGO_PKG_VERSION"), "builder":env!("SMART_BUILD_REVISION"),
+                        "conflicting_install_record":versions::conflict()})
                 )) {
                     diagnostic!("Error writing report: {error}");
                 }
