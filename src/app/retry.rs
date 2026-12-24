@@ -23,7 +23,7 @@ pub(super) fn context(
         origin.supports_retry(!products.is_empty()),
         "incomplete toolchain evidence"
     );
-    let builder = hash_file(&std::env::current_exe()?.canonicalize()?)?;
+    let builder = hash_file(&versions::running_binary()?)?;
     let os = Command::new("/usr/bin/sw_vers")
         .arg("-buildVersion")
         .output()?;

@@ -71,6 +71,39 @@ fn versions_identifies_the_first_cli_without_executing_it_or_loading_a_project()
 }
 
 #[test]
+#[cfg(unix)]
+fn path_alias_does_not_report_a_second_builder() {
+    let tmp = project();
+    let bin = tmp.path().join("alias");
+    let exe = Path::new(env!("CARGO_BIN_EXE_smart-build"));
+    std::os::unix::fs::symlink(exe.parent().unwrap(), &bin).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let invoke = |args: &[&str]| {
+        let out = Command::new(bin.join("smart-build"))
+            .current_dir(tmp.path())
+            .args(args)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json: serde_json::Value = serde_json::from_str(&invoke(&["--status", "--json"])).unwrap();
+    assert_eq!(json["builder_source"], "PATH");
+    assert!(!invoke(&["--status"]).contains("PATH selects another"));
+    let versions = invoke(&["--versions"]);
+    assert!(
+        !versions
+            .lines()
+            .any(|l| l.starts_with("PATH: ") && l.contains(exe.to_str().unwrap()))
+    );
+}
+
+#[test]
 fn automatic_inputs_follow_the_cargo_workspace_layout() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
