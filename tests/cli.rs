@@ -404,6 +404,267 @@ fn project() -> tempfile::TempDir {
 }
 
 #[test]
+fn only_a_verified_feature_variant_can_return_from_cache() {
+    let tmp = project();
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='worker'\nversion='0.1.0'\nedition='2021'\n[features]\na=[]\nb=[]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main(){
+            #[cfg(feature="a")] println!("{}", include_str!("../a.txt"));
+            #[cfg(feature="b")] println!("{}", include_str!("../b.txt"));
+        }"#,
+    )
+    .unwrap();
+    fs::write(root.join("a.txt"), "a").unwrap();
+    fs::write(root.join("b.txt"), "b").unwrap();
+    for feature in ["a", "b", "a"] {
+        fs::write(
+            root.join("SmartBuild.toml"),
+            format!("features=['{feature}']\n"),
+        )
+        .unwrap();
+        cli(root, &["--debug"], true);
+        cli(root, &["--debug", "--check"], true);
+        let bin = root.join(format!(
+            "target/debug/worker{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let output = Command::new(bin).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), feature);
+    }
+    // Do not keep the prior variant's retired input in the new receipt.
+    fs::write(root.join("b.txt"), "unrelated").unwrap();
+    cli(root, &["--debug", "--check"], true);
+    let triple = env!("BUILD_TARGET")
+        .to_ascii_uppercase()
+        .replace(['-', '.'], "_");
+    for (key, value, valid) in [
+        ("CARGO_PROFILE_DEV_OPT_LEVEL".to_owned(), "1", false),
+        (
+            format!("CARGO_TARGET_{triple}_LINKER"),
+            "private_marker",
+            false,
+        ),
+        (
+            format!("CARGO_TARGET_{triple}_RUSTFLAGS"),
+            "--cfg=private_marker",
+            false,
+        ),
+        ("CARGO_PROFILE_RELEASE_OPT_LEVEL".into(), "1", true),
+        ("CARGO_BUILD_JOBS".into(), "1", true),
+        (
+            "CARGO_TARGET_ANOTHER_PLATFORM_LINKER".into(),
+            "private_marker",
+            true,
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_smart-build"))
+            .current_dir(root)
+            .args(["--debug", "--check", "--json"])
+            .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env(&key, value)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), valid, "{key}: {output:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private_marker"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_reports_must_still_belong_to_the_project_after_cargo_exits() {
+    use std::os::unix::fs::PermissionsExt;
+    // Reproduce the exact hand-off with no timing assumptions. The launcher
+    // withholds Cargo's JSON until a second workspace has tried to publish.
+    let dir = tempfile::Builder::new()
+        .prefix("shared output ")
+        .tempdir()
+        .unwrap();
+    let root = dir.path();
+    let tools = root.join("tools");
+    fs::create_dir(&tools).unwrap();
+    fs::create_dir(root.join(".cargo")).unwrap();
+    let config = root.join(".cargo/config.toml");
+    fs::write(&config, "[build]\ntarget-dir='shared'\n").unwrap();
+    for name in ["first", "second"] {
+        let project = root.join(name);
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("Cargo.toml"),format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[features]\nother=[]\n[[bin]]\nname='worker'\npath='src/main.rs'\n")).unwrap();
+        fs::write(
+            project.join("src/main.rs"),
+            format!("fn main(){{println!(\"{{}}\",if cfg!(feature=\"other\"){{\"other\"}}else{{\"{name}\"}});}}"),
+        )
+        .unwrap();
+        assert!(
+            Command::new("cargo")
+                .current_dir(&project)
+                .args(["generate-lockfile", "--offline"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let launcher = tools.join("cargo");
+    fs::write(
+        &launcher,
+        r#"#!/bin/sh
+set -eu
+export PATH="$REAL_PATH"
+if [ "$1" != build ]; then exec cargo "$@"; fi
+cargo "$@" > ../messages
+case "$RIVAL $* " in
+    "no-finish "*" --frozen "*) grep -v '"reason":"build-finished"' ../messages; exit 0;;
+    "no-product "*" --frozen "*) grep -v '"reason":"compiler-artifact"' ../messages; exit 0;;
+    "no-finish "*|"no-product "*) cat ../messages; exit 0;;
+esac
+cd ../second
+if [ "$RIVAL" = external ]; then
+    cargo build --frozen --config 'build.dep-info-basedir="."'
+elif [ "$RIVAL" = ordinary ]; then
+    cargo build --frozen
+elif [ "$RIVAL" = samebase ]; then
+    cd ../first
+    cargo build --frozen --features other --config "build.dep-info-basedir=\"$(cd ../shared && pwd)\""
+elif [ "$RIVAL" = feature ]; then
+    cd ../first
+    cargo build --frozen --features other
+elif "$BUILDER" --debug > ../rival-output 2> ../diagnostic; then
+    test "$RIVAL" = separate
+else
+    test "$RIVAL" = shared
+    grep -q cargo_target ../diagnostic
+fi
+cat ../messages
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let mock_path =
+        std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&path))).unwrap();
+    let first = root.join("first");
+    let builder = env!("CARGO_BIN_EXE_smart-build");
+    let build = |mode: &str| {
+        Command::new(builder)
+            .current_dir(&first)
+            .arg("--debug")
+            .env("BUILDER", builder)
+            .env("RIVAL", mode)
+            .env("PATH", &mock_path)
+            .env("REAL_PATH", &path)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_NET_OFFLINE", "true")
+            .output()
+            .unwrap()
+    };
+    let product = |path: &str, expected: &str| {
+        let result = Command::new(root.join(path)).output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), expected);
+    };
+    for rival in ["samebase", "external", "ordinary", "feature"] {
+        let rejected = build(rival);
+        assert!(
+            !rejected.status.success()
+                && String::from_utf8_lossy(&rejected.stderr).contains("cargo_reuse"),
+            "{rejected:?}"
+        );
+        assert!(!first.join(".smart-build/dev-default.json").exists());
+        product(
+            "shared/debug/worker",
+            if matches!(rival, "feature" | "samebase") {
+                "other"
+            } else {
+                "second"
+            },
+        );
+    }
+    for (mode, reason) in [
+        ("no-finish", "cargo_incomplete"),
+        ("no-product", "cargo_reuse"),
+    ] {
+        let rejected = build(mode);
+        assert!(
+            !rejected.status.success()
+                && String::from_utf8_lossy(&rejected.stderr).contains(reason),
+            "{rejected:?}"
+        );
+        assert!(!first.join(".smart-build/dev-default.json").exists());
+    }
+    let guarded = build("shared");
+    assert!(guarded.status.success(), "{guarded:?}");
+    product("shared/debug/worker", "first");
+    cli(&first, &["--debug", "--check"], true);
+    fs::write(&config, "[build]\ntarget-dir='other'\n").unwrap();
+    cli(&first, &["--debug", "--check"], false);
+    fs::create_dir(root.join("second/.cargo")).unwrap();
+    fs::write(
+        root.join("second/.cargo/config.toml"),
+        "[build]\ntarget-dir='own'\n",
+    )
+    .unwrap();
+    let distinct = build("separate");
+    assert!(distinct.status.success(), "{distinct:?}");
+    product("other/debug/worker", "first");
+    product("second/own/debug/worker", "second");
+}
+
+#[test]
+fn an_explicit_final_directory_does_not_override_the_intermediate_directory() {
+    let tmp = project();
+    let root = tmp.path();
+    fs::write(
+        root.join("SmartBuild.toml"),
+        "inputs=['src']\ntarget_dir='target'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("build.rs"),
+        r#"fn main() {
+        println!("cargo::rerun-if-changed=src/main.rs");
+        println!("cargo::rustc-env=FIXTURE_CACHE={}", std::env::var("OUT_DIR").unwrap());
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() { println!("{}", env!("FIXTURE_CACHE")); }"#,
+    )
+    .unwrap();
+    let check = |name: &str, args: &[&str], expected| {
+        let output = Command::new(env!("CARGO_BIN_EXE_smart-build"))
+            .current_dir(root)
+            .arg("--debug")
+            .args(args)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_BUILD_BUILD_DIR", root.join(name))
+            .env("CARGO_NET_OFFLINE", "true")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), expected, "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(name));
+    };
+    for (here, other) in [("cache-a", "cache-b"), ("cache-b", "cache-a")] {
+        check(here, &[], true);
+        let exe = root.join(format!(
+            "target/debug/worker{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let result = Command::new(exe).output().unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains(here));
+        check(here, &["--check", "--json"], true);
+        check(other, &["--check", "--json"], false);
+    }
+}
+
+#[test]
 fn cargo_receipt_tracks_input_drift_and_output_tampering() {
     let tmp = project();
     let root = tmp.path();
@@ -853,7 +1114,7 @@ echo '{"reason":"build-finished","success":true}'"#,
         ),
         (
             "missing-proof",
-            r#"printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"worker"},"fresh":true,"executable":"%s/target/release/worker"}\n' "$PWD"
+            r#"printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"worker","src_path":"%s/src/main.rs"},"fresh":true,"executable":"%s/target/release/worker"}\n' "$PWD" "$PWD"
 echo '{"reason":"build-finished","success":true}'"#,
             "cargo_reuse",
         ),
@@ -865,7 +1126,7 @@ echo '{"reason":"build-finished","success":true}'"#,
         ),
         ("exit", "exit 42", "child_exit"),
     ] {
-        fs::write(&mock,format!("#!/bin/sh\nif [ \"$1\" != build ]; then echo cargo; exit 0; fi\necho '    Blocking waiting for file lock on private_canary' >&2\n{action}\n")).unwrap();
+        fs::write(&mock,format!("#!/bin/sh\nif [ \"$1\" = metadata ]; then printf '{{\"target_directory\":\"%s/target\"}}\\n' \"$PWD\"; exit 0; fi\nif [ \"$1\" != build ]; then echo cargo; exit 0; fi\necho '    Blocking waiting for file lock on private_canary' >&2\n{action}\n")).unwrap();
         fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_smart-build"))
             .current_dir(root)

@@ -146,7 +146,7 @@ pub(crate) fn plan(
         "incomplete Cargo dependency evidence"
     );
 
-    let metadata = cargo::metadata()?;
+    let metadata = cargo::metadata(cfg)?;
     let policy = &metadata["metadata"]["smart-build"];
     if automatic {
         ensure!(

@@ -444,12 +444,20 @@ fn inputs(cfg: &Recipe, config: &Path, opts: &Options) -> Result<Hashes> {
         }
     }
     let discover = paths.is_empty();
+    let metadata = if cargo {
+        Some(cargo::metadata(cfg)?)
+    } else {
+        None
+    };
     if discover && cargo {
         ensure!(
             Path::new("Cargo.toml").is_file(),
             "no Cargo.toml in the selected project; select a Cargo root or declare a SwiftPM product in SmartBuild.toml"
         );
-        cargo::workspace_inputs(&mut paths)?;
+        cargo::workspace_inputs(
+            &mut paths,
+            metadata.as_ref().context("missing workspace metadata")?,
+        )?;
     }
     if discover || cargo {
         // Explicit source roots do not replace Cargo's build definition.
@@ -484,16 +492,66 @@ fn inputs(cfg: &Recipe, config: &Path, opts: &Options) -> Result<Hashes> {
     paths.sort();
     paths.dedup_by(|child, parent| child.starts_with(&*parent));
     let mut hashes = snapshot(paths)?;
+    if let Some(meta) = &metadata {
+        let target = cargo::target_directory(meta)?;
+        if let Some(dir) = cargo::build_directory(meta)?
+            && dir != target
+        {
+            hashes.insert(
+                "<cargo-build-dir>".into(),
+                blake3::hash(dir.as_os_str().as_encoded_bytes()).to_string(),
+            );
+        }
+        if cfg.target_dir.is_none() && target != std::env::current_dir()?.join("target") {
+            hashes.insert(
+                "<cargo-target-dir>".into(),
+                blake3::hash(target.as_os_str().as_encoded_bytes()).to_string(),
+            );
+        }
+    }
     if let Some(pin) = project_pin()? {
         hashes.insert("<builder>".into(), pin);
     }
     // Compiler flags can change the executable with no edit to a source file.
     // Unset defaults stay absent so earlier matching receipts remain readable.
+    let mut settings = Vec::new();
+    if cargo {
+        let triple = image::cargo_target(opts.target.as_deref())?
+            .to_ascii_uppercase()
+            .replace(['-', '.'], "_");
+        for option in ["LINKER", "RUSTFLAGS"] {
+            settings.push(format!("CARGO_TARGET_{triple}_{option}"));
+        }
+        // Only the selected profile can affect this product. Build job counts
+        // and linker settings for unrelated platforms are not product inputs.
+        let profile = if opts.debug { "DEV" } else { "RELEASE" };
+        for option in [
+            "OPT_LEVEL",
+            "DEBUG",
+            "SPLIT_DEBUGINFO",
+            "STRIP",
+            "DEBUG_ASSERTIONS",
+            "OVERFLOW_CHECKS",
+            "LTO",
+            "PANIC",
+            "INCREMENTAL",
+            "CODEGEN_UNITS",
+            "RPATH",
+            "CODEGEN_BACKEND",
+            "RUSTFLAGS",
+        ] {
+            settings.push(format!("CARGO_PROFILE_{profile}_{option}"));
+        }
+    }
     let compiler_env = [
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",
         "CARGO_BUILD_RUSTFLAGS",
         "RUSTC",
+        "RUSTUP_TOOLCHAIN",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
         "RUSTC_WRAPPER",
         "RUSTC_WORKSPACE_WRAPPER",
         "MACOSX_DEPLOYMENT_TARGET",
@@ -501,6 +559,7 @@ fn inputs(cfg: &Recipe, config: &Path, opts: &Options) -> Result<Hashes> {
         "DEVELOPER_DIR",
     ]
     .into_iter()
+    .chain(settings.iter().map(String::as_str))
     .chain(cfg.target_dir.is_none().then_some("CARGO_TARGET_DIR"))
     .chain(opts.target.is_none().then_some("CARGO_BUILD_TARGET"))
     .filter(|key| cargo && std::env::var_os(key).is_some());
@@ -832,6 +891,9 @@ fn execute(opts: &Options, pending: &mut Option<PathBuf>) -> Result<bool> {
                         .context(Blocked("app_coordination"))?,
                 );
             }
+            // Drop the Cargo target guard only after the receipt (or the app)
+            // has been published. This binding intentionally spans the branch.
+            let artifacts;
             if let Some(package) = &cfg.swift_package {
                 attempt.phase("swiftpm");
                 outputs = package.build(cfg.jobs, attempt)?;
@@ -854,11 +916,11 @@ fn execute(opts: &Options, pending: &mut Option<PathBuf>) -> Result<bool> {
                 }
             } else {
                 let initial_count = before.len();
-                let artifacts = cargo::build(
+                artifacts = cargo::build(
                     &cfg,
                     opts,
                     previous.as_ref(),
-                    &mut before,
+                    cargo::Inputs::new(&mut before, &extra)?,
                     &mut outputs,
                     &mut consumers,
                     attempt,

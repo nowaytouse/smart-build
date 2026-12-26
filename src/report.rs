@@ -13,7 +13,8 @@ impl std::fmt::Display for Blocked {
             "child_exit" => f.write_str("child process exited unsuccessfully"),
             "cargo_build" => f.write_str("build failed"),
             "cargo_incomplete" | "cargo_stream" => f.write_str("incomplete Cargo evidence"),
-            "cargo_reuse" => f.write_str("cannot confirm Cargo reuse"),
+            "cargo_reuse" => f.write_str("cannot confirm Cargo ownership or reuse"),
+            "cargo_target" => f.write_str("cannot secure the Cargo target directory"),
             "app_coordination" => f.write_str("cannot safely update the app"),
             _ => write!(f, "cannot validate {}", self.0),
         }
@@ -438,6 +439,10 @@ impl Summary {
         }
         if self.reason.as_deref() == Some("cargo_reuse") {
             reportln!("Cargo cache conflict. Rebuild in a fresh target directory.");
+        } else if self.reason.as_deref() == Some("cargo_target") {
+            reportln!(
+                "Check target lock permissions, wait for other writers or select a separate target directory."
+            );
         } else if self.reason.as_deref() == Some("app_coordination") {
             reportln!("Check app activity and lock permissions. Retry after active tasks finish.");
         }
@@ -688,7 +693,7 @@ pub fn changes(
         let category = match path.to_str().unwrap_or_default() {
             "<revision>" => "revision",
             "<signing>" => "signing",
-            "<recipe>" | "<builder>" | "SmartBuild.lock" => "configuration",
+            "<recipe>" | "<builder>" | "<cargo-target-dir>" | "SmartBuild.lock" => "configuration",
             _ if path == Path::new(".cargo/config.toml") || path == Path::new(".cargo/config") => {
                 "configuration"
             }

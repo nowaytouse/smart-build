@@ -236,7 +236,8 @@ For a failed run, compare the final phase with the recorded reason.
 | `cargo_build` | Cargo reported an unsuccessful build. Inspect the compiler diagnostic in the terminal. |
 | `child_signal`, `child_exit` | Inspect the signal or exit code. A signal alone cannot identify a user cancellation. |
 | `cargo_stream`, `cargo_incomplete` | Cargo's stream was malformed or ended without a completion record. Check wrappers and retry. |
-| `cargo_reuse` | Cache evidence conflicts. Rebuild the affected target in a fresh target directory. |
+| `cargo_target` | Another builder may own this target directory. Check permissions, wait for it to finish or use a separate directory. |
+| `cargo_reuse` | Artifact ownership or cache evidence conflicts. Rebuild the affected target in a fresh target directory. |
 
 For an app, compare the installed copy with `--check --installed ./Example.app`
 before retrying. A Cargo-only check covers its recorded outputs. An external
@@ -257,6 +258,13 @@ scripts, manifests, dependency locks and compiler flags. Set values of
 `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` contribute hashes to Rust inputs.
 Smart Build also tracks `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET` unless
 overridden by `target_dir` or `--target`, respectively.
+Cargo resolves both inherited final directories and separate intermediate
+directories configured by `build.build-dir` or `CARGO_BUILD_BUILD_DIR`.
+A change to either effective path can change embedded build paths and
+invalidates the recorded inputs. Smart Build also tracks the selected
+target’s linker and Rust flags, explicit `RUSTUP_TOOLCHAIN`, Cargo compiler
+overrides and the active development or release profile settings. Job counts
+and settings specific to another profile or target are excluded.
 Declare project-specific settings in `env_inputs`. A change in the reported
 Cargo or rustc version is advisory. It does not invalidate an installed app.
 
@@ -312,12 +320,44 @@ Use up to 64 short ASCII labels containing letters, digits, underscores or
 hyphens. These diagnostics may overlap. An invalid report is ignored and
 never substitutes for the exit status.
 
+## Shared builds
+
+Smart Build holds a nonblocking lock on the resolved Cargo target directory
+from the first Cargo build through publication of the receipt or app. Two
+projects can use different target directories with the same Cargo download
+cache. Sharing the final directory serializes Smart Build writers, including
+different profiles. Retrying after an interruption does not require removing
+a lock file. The OS releases the lock when the process exits.
+
+Ordinary Cargo invocations ignore this lock. Smart Build records an early
+artifact digest and sets `build.dep-info-basedir` for its Cargo invocation
+to the selected target directory. It checks the resulting relative output
+name and originating source against Cargo’s report before accepting a product.
+
+With Cargo 1.91 or later, a second, frozen invocation selects the requested
+units from the same intermediate cache into a private temporary directory.
+Both Cargo reports must complete successfully. The private files must match
+the original selection byte for byte, even if an external build switched
+features before the first report arrived. The extra invocation can run build
+scripts again if Cargo considers them stale. Older Cargo versions that omit
+the build directory from metadata warn that this comparison is unavailable.
+Keep independent writers in separate target directories. File checks can
+detect a conflicting replacement but cannot prevent a later external write.
+If a build stopped before it could record a newly compiled product, a later
+cache hit can lack proof. Use a fresh directory and keep the last verified app.
+
 ## When Cargo reports a cache hit
 
 Smart Build stops on a changed cached binary or a conflict between the
 previous dependency fingerprint and current inputs. The latter can happen
 when you restore a source file with the old modification time. A separate
 Cargo invocation can also replace the executable.
+
+Switching back to a verified feature set can restore an earlier executable.
+Smart Build remembers up to eight variants per output path. Accepting a
+changed cached executable requires a matching record of its bytes, declared
+inputs and product-specific dependencies. Each record stores a digest.
+A retired template from another feature does not invalidate the new receipt.
 
 Explicit `inputs` still track the root Cargo.toml, Cargo.lock, build.rs,
 project Cargo configuration and Rust toolchain files.
