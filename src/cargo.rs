@@ -97,6 +97,10 @@ impl TargetGuard {
                 "unexpected Cargo target directory"
             );
         }
+        Self::lock(dir, build_directory(&meta)?.map(Path::to_owned))
+    }
+
+    fn lock(dir: &Path, intermediate: Option<PathBuf>) -> Result<Self> {
         fs::create_dir_all(dir).context("create Cargo target directory")?;
         let root = dir.canonicalize()?;
         ensure!(root.is_dir(), "invalid Cargo target directory");
@@ -122,9 +126,34 @@ impl TargetGuard {
         Ok(Self {
             base: std::path::absolute(dir)?,
             root,
-            intermediate: build_directory(&meta)?.map(Path::to_owned),
+            intermediate,
             _lock: file,
         })
+    }
+
+    // Cargo can decide to relink a unit during the second invocation, e.g.
+    // after splitting a Unicode space in dep-info. Two Windows links need
+    // not produce identical PE files. Nightly Cargo can retain its own
+    // selection inside the first build, before releasing its file lock.
+    fn retain_binaries(&self, cmd: &mut Command) -> Result<tempfile::TempDir> {
+        let copies = tempfile::Builder::new()
+            .prefix(".smart-build-")
+            .tempdir_in(&self.base)?;
+        cmd.args(["-Z", "unstable-options", "--artifact-dir"])
+            .arg(copies.path());
+        Ok(copies)
+    }
+
+    fn confirm_binaries(&self, copies: &Path, expected: &Hashes) -> Result<()> {
+        for (path, digest) in expected {
+            let witness = copies.join(path.file_name().context("missing executable name")?);
+            self.check(&witness)?;
+            ensure!(
+                hash_file(&witness).context("read private Cargo executable")? == *digest,
+                "Cargo retained a different executable. Use separate target directories."
+            );
+        }
+        Ok(())
     }
 
     // A launcher may buffer all of Cargo's JSON while another command
@@ -349,6 +378,15 @@ fn collect(
         cmd.env("MACOSX_DEPLOYMENT_TARGET", &minimum);
         confirm.env("MACOSX_DEPLOYMENT_TARGET", minimum);
     }
+    let copies = if cfg!(windows) && !library && provenance::nightly_cargo() {
+        Some(
+            guard
+                .retain_binaries(cmd)
+                .context(Blocked("cargo_target"))?,
+        )
+    } else {
+        None
+    };
     let events = attempt.events.clone();
     run_cargo(cmd, attempt, |msg, fresh| {
         let target = &msg["target"];
@@ -416,9 +454,16 @@ fn collect(
         }
         Ok(())
     })?;
-    guard
-        .confirm(&mut confirm, &seen, attempt)
-        .context("confirm Cargo selection")?;
+    if let Some(copies) = copies {
+        guard
+            .confirm_binaries(copies.path(), &seen)
+            .context(Blocked("cargo_reuse"))
+            .context("confirm Cargo selection")?;
+    } else {
+        guard
+            .confirm(&mut confirm, &seen, attempt)
+            .context("confirm Cargo selection")?;
+    }
     for path in seen.keys() {
         guard.check(path).context(Blocked("cargo_target"))?;
     }
@@ -925,4 +970,49 @@ pub fn build(
         products.inherited = installed.inherited;
     }
     Ok(products)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_build_copy_detects_a_replaced_executable() -> Result<()> {
+        if !provenance::nightly_cargo() {
+            return Ok(());
+        }
+        let project = tempfile::tempdir()?;
+        let dir = project.path();
+        fs::create_dir(dir.join("src"))?;
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname='observer'\nversion='0.1.0'\nedition='2021'\n",
+        )?;
+        let asset = "title\u{2003}v1.txt";
+        fs::write(dir.join(asset), "one")?;
+        fs::write(
+            dir.join("src/main.rs"),
+            format!(r#"fn main(){{println!("{{}}",include_str!("../{asset}"));}}"#),
+        )?;
+        let base = dir.join("target");
+        let guard = TargetGuard::lock(&base, None)?;
+        let mut build = Command::new("cargo");
+        build
+            .current_dir(dir)
+            .args(["build", "--offline", "--quiet", "--target-dir"])
+            .arg(&base);
+        let copies = guard.retain_binaries(&mut build)?;
+        assert!(build.status()?.success());
+        let exe = format!("observer{}", std::env::consts::EXE_SUFFIX);
+        let path = base.join("debug").join(&exe);
+        let mut expected = Hashes::from([(path.clone(), hash_file(&path)?)]);
+        guard.confirm_binaries(copies.path(), &expected)?;
+        fs::rename(&path, path.with_extension("prior"))?;
+        fs::write(&path, b"another build")?;
+        expected.insert(path.clone(), hash_file(&path)?);
+        assert!(guard.confirm_binaries(copies.path(), &expected).is_err());
+        fs::remove_file(copies.path().join(exe))?;
+        assert!(guard.confirm_binaries(copies.path(), &expected).is_err());
+        Ok(())
+    }
 }

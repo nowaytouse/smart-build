@@ -95,6 +95,14 @@ fn version(tool: &str) -> Option<String> {
     version_output(tool, "--version")
 }
 
+pub fn nightly_cargo() -> bool {
+    version("cargo").is_some_and(|line| {
+        line.split_whitespace()
+            .nth(1)
+            .is_some_and(|v| v.ends_with("-nightly"))
+    })
+}
+
 pub fn sdk_build() -> Option<String> {
     if cfg!(target_os = "macos") {
         version_output("/usr/bin/xcrun", "--show-sdk-build-version")

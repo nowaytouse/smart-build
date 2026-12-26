@@ -334,13 +334,20 @@ artifact digest and sets `build.dep-info-basedir` for its Cargo invocation
 to the selected target directory. It checks the resulting relative output
 name and originating source against Cargo’s report before accepting a product.
 
-With Cargo 1.91 or later, a second, frozen invocation selects the requested
-units from the same intermediate cache into a private temporary directory.
-Both Cargo reports must complete successfully. The private files must match
-the original selection byte for byte, even if an external build switched
-features before the first report arrived. The extra invocation can run build
-scripts again if Cargo considers them stale. Older Cargo versions that omit
-the build directory from metadata warn that this comparison is unavailable.
+With nightly Cargo on Windows, binary builds use Cargo's experimental
+`--artifact-dir` to retain the selected executables in a private directory
+during the same build. This avoids a second link when a dependency name
+contains Unicode whitespace. A missing or different executable stops delivery.
+
+For other builds with Cargo 1.91 or later, a second, frozen invocation selects
+the requested units from the same intermediate cache into a private temporary
+directory. Both reports must complete successfully. If Cargo relinks a stale
+unit and the linker produces different bytes, verification stops. This can
+affect stable Cargo on Windows. Older Cargo versions that omit the build
+directory from metadata warn when the comparison is unavailable.
+
+Both paths require the private files to match the original selection byte for
+byte, even if another build switched features before the first report arrived.
 Keep independent writers in separate target directories. File checks can
 detect a conflicting replacement but cannot prevent a later external write.
 If a build stopped before it could record a newly compiled product, a later
